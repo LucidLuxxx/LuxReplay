@@ -4,7 +4,7 @@
    The version is shown in the Settings window and in the exe's Properties > Details.
 2. **Test:** `cargo test`
 3. **Build both downloads:** run `installer\build-installer.bat` (needs
-   [Inno Setup 6](https://jrsoftware.org/isdl.php)). It builds the exe, then wraps it in the installer:
+   [Inno Setup](https://jrsoftware.org/isdl.php) (6.3 or newer, 7 works too)). It builds the exe, then wraps it in the installer:
    - `target\release\LuxReplay.exe` (the portable version)
    - `dist\LuxReplay-Setup-x.y.z.exe` (the installer)
 

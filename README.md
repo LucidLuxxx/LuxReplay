@@ -135,13 +135,13 @@ You need [Rust](https://rustup.rs) and the Visual Studio Build Tools with the **
 workload (it includes the Windows SDK, which is used to embed the icon).
 
 ```
-git clone <this repository>
-cd luxreplay
+git clone https://github.com/LucidLuxxx/LuxReplay.git
+cd LuxReplay
 build.bat
 ```
 
 `build.bat` runs `cargo build --release` and leaves the exe at `target\release\LuxReplay.exe`. Run the
-tests with `cargo test`. To also build the installer, install [Inno Setup 6](https://jrsoftware.org/isdl.php)
+tests with `cargo test`. To also build the installer, install [Inno Setup](https://jrsoftware.org/isdl.php) (6.3 or newer, 7 works too)
 and run `installer\build-installer.bat`. The release build links the C runtime statically, so the exe runs on a clean
 Windows install without the Visual C++ Redistributable.
 
@@ -164,3 +164,7 @@ To change the icon, replace `assets/icon.ico` (multi-size, 16-256 px) and `asset
 RGBA, used in the Settings window) and rebuild.
 
 Publishing a new version: see [docs/RELEASING.md](docs/RELEASING.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

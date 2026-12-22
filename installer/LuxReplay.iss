@@ -14,11 +14,10 @@
 AppId={{F59DA68E-D89A-43E0-8770-613E07B3DE57}
 AppName=LuxReplay
 AppVersion={#AppVersion}
-; TODO: put your name or GitHub username here and your repository address below.
-AppPublisher=LuxReplay
-AppPublisherURL=https://github.com/YOUR-USERNAME/luxreplay
-AppSupportURL=https://github.com/YOUR-USERNAME/luxreplay/issues
-AppUpdatesURL=https://github.com/YOUR-USERNAME/luxreplay/releases
+AppPublisher=LucidLuxxx
+AppPublisherURL=https://github.com/LucidLuxxx/LuxReplay
+AppSupportURL=https://github.com/LucidLuxxx/LuxReplay/issues
+AppUpdatesURL=https://github.com/LucidLuxxx/LuxReplay/releases
 
 ; Per-user install by default: no administrator prompt, goes to %LOCALAPPDATA%\Programs\LuxReplay.
 ; The user can still choose "for all users" in a dialog at the start, which asks for admin rights.
