@@ -13,7 +13,7 @@ hotkey it saves that footage to an MP4. Nothing is written to disk until you pre
 - **One audio track.** Game/desktop sound and your microphone are mixed into a single track, with a
   separate level slider for the mic so you can fix quiet clips without changing your Windows mic volume.
 
-
+![Settings window](docs/settings.png)
 
 ## Download and run
 
