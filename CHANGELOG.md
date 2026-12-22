@@ -1,9 +1,5 @@
 # Changelog
 
-## Unreleased
-- Optional pause/resume hotkey (Settings > Pause hotkey).
-- "Pause recording" is remembered when LuxReplay is closed and reopened.
-
 ## 1.0.0
 First public release.
 
@@ -16,3 +12,5 @@ First public release.
 - Optional start with Windows (Task Scheduler: at logon and at workstation unlock).
 - Installer (per-user, no admin needed) as well as a portable exe.
 - Runs at Below Normal CPU priority by default; no logging unless `debug_log` is enabled.
+- Optional pause/resume hotkey (Settings > Pause hotkey).
+- "Pause recording" is remembered when LuxReplay is closed and reopened.

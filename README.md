@@ -22,8 +22,8 @@ On the [Releases](../../releases) page there are two downloads. Pick one:
 - **`LuxReplay-Setup-x.y.z.exe`, the installer (recommended).** Installs for your user account, with no
   administrator prompt, adds a Start menu entry and an uninstaller in *Settings > Apps*. Updating is
   just running a newer installer.
-- **`LuxReplay.exe`, the portable version.** No installation: put it in a folder of its own (for example
-  `C:\Tools\LuxReplay\`) and double-click it. Delete the file to remove it.
+- **`LuxReplay-Portable.zip`, the portable version.** No installation: unzip it into a folder of its own (for
+  example `C:\Tools\LuxReplay\`) and double-click `LuxReplay.exe`. Delete the folder to remove it.
 
 Then:
 
