@@ -103,7 +103,7 @@ pub struct Pipeline {
 
 impl Pipeline {
     pub fn start(cfg: &Config) -> Result<Pipeline, String> {
-        let src = capture::open_source(cfg.monitor).map_err(|e| format!("screen capture setup failed: {e}"))?;
+        let src = capture::open_source(cfg.monitor, cfg.gpu_priority).map_err(|e| format!("screen capture setup failed: {e}"))?;
         let (w, h) = cfg.output_size(src.native.0, src.native.1);
         let bitrate = cfg.video_bitrate(w, h);
         let encoder = VideoEncoder::new(&src.gpu.device, w, h, cfg.fps, bitrate).map_err(|e| format!("{e}"))?;

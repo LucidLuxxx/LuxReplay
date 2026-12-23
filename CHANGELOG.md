@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- New advanced option `gpu_priority` (`"high"` by default, `"normal"` to cost a GPU-bound game the least).
+
 ## 1.0.0
 First public release.
 

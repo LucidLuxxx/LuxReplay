@@ -277,7 +277,7 @@ pub fn monitor_is_hdr(index: u32) -> bool {
 }
 
 /// `index` 0 = primary monitor, 1.. = the monitors in DXGI order.
-pub fn open_source(index: u32) -> Result<Source> {
+pub fn open_source(index: u32, gpu_priority: crate::config::GpuPriority) -> Result<Source> {
     let mons = list_monitors()?;
     if mons.is_empty() {
         return Err(fail("no monitors found"));
@@ -307,10 +307,11 @@ pub fn open_source(index: u32) -> Result<Source> {
     }
     let device = device.ok_or_else(|| fail("no D3D11 device"))?;
     let context = context.ok_or_else(|| fail("no D3D11 context"))?;
-    // Our GPU work is tiny; let it jump the queue so a busy game can't delay it (OBS does the same).
+    // Our GPU work is tiny. By default it jumps the queue so a busy game can't delay it (OBS does
+    // the same); `gpu_priority = "normal"` leaves it in line with everything else instead.
     if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
         unsafe {
-            let _ = dxgi.SetGPUThreadPriority(7);
+            let _ = dxgi.SetGPUThreadPriority(gpu_priority.dxgi_value());
         }
     }
     // Required because Media Foundation and the capture callback share this device.

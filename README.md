@@ -80,6 +80,7 @@ file in Notepad; the recorder notices the change within a couple of seconds.
 | Key | Default | Meaning |
 |---|---|---|
 | `cpu_priority` | `"below_normal"` | CPU priority of the recorder, so a CPU-bound game always wins. Set `"normal"` if you ever see dropped frames while your CPU is maxed out. |
+| `gpu_priority` | `"high"` | GPU scheduling priority of the recorder's small GPU jobs. `"high"` keeps clips smooth even when a game maxes out the GPU. `"normal"` takes the least performance from a GPU-bound game (try it if a benchmark score drops while recording), but under a heavy GPU load the recorder may fall behind and repeat frames. Capture restarts automatically when you change it. |
 | `hdr_paper_white_nits` | `0` | Brightness treated as SDR white when converting HDR clips. `0` = use Windows' "SDR content brightness" setting. Raise it (try 250-300) to darken HDR clips, lower it to brighten them. |
 | `debug_log` | `false` | Write `%APPDATA%\LuxReplay\luxreplay.log`. Restart LuxReplay after changing it. Leave off normally; nothing is logged or formatted while it is off. |
 

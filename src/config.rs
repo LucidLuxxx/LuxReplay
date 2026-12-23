@@ -92,6 +92,27 @@ pub enum CpuPriority {
     Normal,
 }
 
+/// GPU scheduling priority of the recorder's own (small) GPU jobs.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuPriority {
+    /// Jump ahead of the game's GPU work so frames are never late (what OBS does).
+    High,
+    /// Queue like any other program: the least impact on a GPU-bound game, but under a heavy load
+    /// the recorder may fall behind and repeat frames.
+    Normal,
+}
+
+impl GpuPriority {
+    /// Value for IDXGIDevice::SetGPUThreadPriority (range -7..=7, 0 = default).
+    pub fn dxgi_value(self) -> i32 {
+        match self {
+            GpuPriority::High => 7,
+            GpuPriority::Normal => 0,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Config {
@@ -126,6 +147,9 @@ pub struct Config {
     /// "below_normal" (default) keeps the recorder out of the game's way; "normal" if you ever
     /// see dropped frames while the CPU is pegged. Applied live.
     pub cpu_priority: CpuPriority,
+    /// "high" (default) lets the recorder's GPU jobs jump ahead of the game's; "normal" costs a
+    /// GPU-bound game the least but may repeat frames under heavy load. Needs a capture restart.
+    pub gpu_priority: GpuPriority,
 }
 
 pub const MIN_SECONDS: u32 = 5;
@@ -154,6 +178,7 @@ impl Default for Config {
             debug_log: false,
             mic_boost_percent: 100,
             cpu_priority: CpuPriority::BelowNormal,
+            gpu_priority: GpuPriority::High,
         }
     }
 }
@@ -284,6 +309,7 @@ impl Config {
             || self.capture_cursor != old.capture_cursor
             || self.hdr_to_sdr != old.hdr_to_sdr
             || self.hdr_paper_white_nits != old.hdr_paper_white_nits
+            || self.gpu_priority != old.gpu_priority
     }
 }
 
@@ -342,6 +368,7 @@ mod tests {
     #[test]
     fn recorder_defaults_to_below_normal_priority() {
         assert_eq!(Config::default().cpu_priority, CpuPriority::BelowNormal);
+        assert_eq!(Config::default().gpu_priority, GpuPriority::High);
         // a config.toml written before this setting existed gets the default
         let old: Config = toml::from_str("fps = 60\nmonitor = 1\n").unwrap();
         assert_eq!(old.cpu_priority, CpuPriority::BelowNormal);
@@ -413,5 +440,18 @@ mod tests {
         assert!(!b.needs_restart(&a));
         b.quality = Quality::Ultra;
         assert!(b.needs_restart(&a));
+    }
+
+    #[test]
+    fn gpu_priority_setting() {
+        let old: Config = toml::from_str("fps = 60\n").unwrap();
+        assert_eq!(old.gpu_priority, GpuPriority::High, "existing configs keep today's behaviour");
+        let c: Config = toml::from_str("gpu_priority = \"normal\"\n").unwrap();
+        assert_eq!(c.gpu_priority, GpuPriority::Normal);
+        assert!(toml::to_string(&Config::default()).unwrap().contains("gpu_priority = \"high\""));
+        assert_eq!(GpuPriority::High.dxgi_value(), 7);
+        assert_eq!(GpuPriority::Normal.dxgi_value(), 0);
+        // The device is created when capture starts, so a change must rebuild the pipeline.
+        assert!(c.needs_restart(&Config::default()));
     }
 }
