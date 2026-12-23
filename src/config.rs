@@ -240,12 +240,45 @@ pub fn config_path() -> PathBuf {
 
 impl Config {
     pub fn load() -> Config {
-        let mut cfg = match std::fs::read_to_string(config_path()) {
-            Ok(text) => toml::from_str::<Config>(&text).unwrap_or_default(),
-            Err(_) => Config::default(),
+        Config::load_with_report().0
+    }
+
+    /// Like `load`, plus a list of problems found in config.toml (shown in Settings).
+    pub fn load_with_report() -> (Config, Vec<String>) {
+        let (mut cfg, problems) = match std::fs::read_to_string(config_path()) {
+            Ok(text) => Config::parse_lenient(&text),
+            Err(_) => (Config::default(), Vec::new()),
         };
         cfg.sanitize();
-        cfg
+        (cfg, problems)
+    }
+
+    /// Read config.toml text, keeping every setting that is fine and falling back to the default
+    /// for only the ones that are not (a wrong value or a typo must not reset everything else).
+    pub fn parse_lenient(text: &str) -> (Config, Vec<String>) {
+        let Ok(user) = text.parse::<toml::Table>() else {
+            return (Config::default(), vec!["the file is not valid TOML, so all defaults are used".into()]);
+        };
+        let mut merged = toml::to_string(&Config::default())
+            .ok()
+            .and_then(|t| t.parse::<toml::Table>().ok())
+            .unwrap_or_default();
+        let mut problems = Vec::new();
+        for (key, value) in user {
+            if !merged.contains_key(&key) {
+                problems.push(format!("`{key}` is not a LuxReplay setting"));
+                continue;
+            }
+            let mut candidate = merged.clone();
+            candidate.insert(key.clone(), value);
+            if toml::Value::Table(candidate.clone()).try_into::<Config>().is_ok() {
+                merged = candidate;
+            } else {
+                problems.push(format!("`{key}` has an invalid value"));
+            }
+        }
+        let cfg = toml::Value::Table(merged).try_into::<Config>().unwrap_or_default();
+        (cfg, problems)
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -453,5 +486,41 @@ mod tests {
         assert_eq!(GpuPriority::Normal.dxgi_value(), 0);
         // The device is created when capture starts, so a change must rebuild the pipeline.
         assert!(c.needs_restart(&Config::default()));
+    }
+
+    #[test]
+    fn one_bad_value_does_not_reset_the_other_settings() {
+        let (c, problems) = Config::parse_lenient(
+            "fps = 120\nhotkey = \"Ctrl+F9\"\ngpu_priority = \"lowest\"\ncpu_priority = \"normal\"\n",
+        );
+        assert_eq!(c.fps, 120);
+        assert_eq!(c.hotkey, "Ctrl+F9");
+        assert_eq!(c.cpu_priority, CpuPriority::Normal);
+        assert_eq!(c.gpu_priority, GpuPriority::High, "the bad one falls back to its default");
+        assert_eq!(problems, vec!["`gpu_priority` has an invalid value".to_string()]);
+    }
+
+    #[test]
+    fn typo_in_a_key_and_wrong_type_are_reported() {
+        let (c, problems) = Config::parse_lenient("fpss = 30\nfps = \"fast\"\nmic_boost_percent = 150\n");
+        assert_eq!(c.fps, 60);
+        assert_eq!(c.mic_boost_percent, 150);
+        assert_eq!(problems.len(), 2);
+        assert!(problems.iter().any(|p| p.contains("fpss")));
+        assert!(problems.iter().any(|p| p.contains("`fps` has an invalid")));
+    }
+
+    #[test]
+    fn valid_file_has_no_problems_and_broken_syntax_uses_defaults() {
+        let text = toml::to_string_pretty(&Config { fps: 30, ..Config::default() }).unwrap();
+        let (c, problems) = Config::parse_lenient(&text);
+        assert!(problems.is_empty());
+        assert_eq!(c.fps, 30);
+        let (c, problems) = Config::parse_lenient("fps = = 30");
+        assert_eq!(c, Config::default());
+        assert_eq!(problems.len(), 1);
+        let (c, problems) = Config::parse_lenient("");
+        assert_eq!(c, Config::default());
+        assert!(problems.is_empty());
     }
 }

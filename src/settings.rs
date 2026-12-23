@@ -32,6 +32,8 @@ struct Settings {
     /// Monitors connected when the window was opened (numbers + hardware names for the picker).
     monitors: Vec<crate::capture::MonitorEntry>,
     status: String,
+    /// Problems found in config.toml when the window opened (bad values, typos), if any.
+    config_problems: Vec<String>,
     /// Window height we last asked for; the window is resized to fit its content (see `ui`).
     win_h: f32,
     /// "Start with Windows" lives in Task Scheduler, not in config.toml.
@@ -42,7 +44,7 @@ struct Settings {
 
 impl Settings {
     fn new() -> Self {
-        let cfg = Config::load();
+        let (cfg, config_problems) = Config::load_with_report();
         let st = crate::startup::status();
         Settings {
             saved: cfg.clone(),
@@ -51,6 +53,7 @@ impl Settings {
             hotkey_msg: String::new(),
             monitors: crate::capture::monitor_entries(),
             status: String::new(),
+            config_problems,
             win_h: 0.0,
             autostart: st.enabled,
             autostart_saved: st.enabled,
@@ -271,6 +274,15 @@ impl eframe::App for Settings {
             if !self.hotkey_msg.is_empty() {
                 ui.colored_label(egui::Color32::from_rgb(220, 120, 60), &self.hotkey_msg);
             }
+            if !self.config_problems.is_empty() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(220, 120, 60),
+                    format!(
+                        "config.toml has problems: {}. Defaults are used for those. Press Apply to rewrite the file.",
+                        self.config_problems.join("; ")
+                    ),
+                );
+            }
 
             ui.add_space(12.0);
             ui.separator();
@@ -291,7 +303,7 @@ impl eframe::App for Settings {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let startup_dirty = self.autostart != self.autostart_saved || (self.autostart && self.autostart_stale);
-                let dirty = self.cfg != self.saved || startup_dirty;
+                let dirty = self.cfg != self.saved || startup_dirty || !self.config_problems.is_empty();
                 if ui.add_enabled(dirty, egui::Button::new("Apply")).clicked() {
                     let mut c = self.cfg.clone();
                     c.sanitize();
@@ -299,6 +311,7 @@ impl eframe::App for Settings {
                         Ok(()) => {
                             self.saved = c.clone();
                             self.cfg = c;
+                            self.config_problems.clear();
                             self.status = "Saved. The recorder picks it up within a couple of seconds.".into();
                         }
                         Err(e) => self.status = format!("Could not save settings: {e}"),

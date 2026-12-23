@@ -76,6 +76,8 @@ exit and restart LuxReplay (or restart the PC) until you un-pause it from the sa
 ### Advanced options (`config.toml`)
 Settings are stored in `%APPDATA%\LuxReplay\config.toml`. A few options have no checkbox. Edit the
 file in Notepad; the recorder notices the change within a couple of seconds.
+A value LuxReplay doesn't recognise (or a mistyped key) only resets that one setting to its default, and
+the Settings window lists what it ignored; press Apply there to rewrite the file with valid values.
 
 | Key | Default | Meaning |
 |---|---|---|
