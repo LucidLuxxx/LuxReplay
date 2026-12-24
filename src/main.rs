@@ -21,6 +21,8 @@ mod capture;
 #[cfg(windows)]
 mod encoder;
 #[cfg(windows)]
+mod folderpick;
+#[cfg(windows)]
 mod pipeline;
 #[cfg(windows)]
 mod settings;

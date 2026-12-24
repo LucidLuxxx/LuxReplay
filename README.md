@@ -61,12 +61,14 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 | Monitor | One numbered button per connected monitor, in the same order as Windows' Display settings. Hover a number to see that monitor's name. |
 | Save hotkey | Click the box, then press the key combination you want. |
 | Pause hotkey | Optional. Pauses and resumes recording from the keyboard, even in a game (you hear a beep). Empty by default; click to set one, **Clear** to remove it. |
-| Save folder | Where clips are written. |
+| Save folder | Where clips are written. Type a path or press **Browse...** to pick a folder. |
 | Audio | Record game/desktop sound, and optionally mix in your default microphone. |
 | Mic level | Boosts or lowers the microphone **in clips only** (0 to 400 %, default 100 %). Discord and Windows are not affected. If clips sound too quiet, try 130-200 %. Loud peaks are softened instead of crackling. |
 | Cursor | Show the mouse cursor in clips. |
 | HDR | Convert HDR to SDR so clips look right (on by default; only does anything while the monitor is in HDR mode). |
 | Startup | Start LuxReplay when you sign in or unlock your PC (creates a Task Scheduler task; unticking removes it). |
+| CPU priority | Below normal (default) keeps a CPU-heavy game in front of the recorder; choose Normal if clips drop frames while your CPU is maxed out. Applied within a couple of seconds. |
+| GPU priority | High (default) keeps clips smooth even when a game maxes out the GPU. Normal takes the least performance from the game (try it if a benchmark score drops while recording), but under a heavy GPU load the recorder may fall behind and repeat frames. Capture restarts automatically when you change it. |
 | Feedback | Beep when a clip is saved or when recording is paused / resumed. |
 
 ### Tray menu
@@ -81,8 +83,6 @@ the Settings window lists what it ignored; press Apply there to rewrite the file
 
 | Key | Default | Meaning |
 |---|---|---|
-| `cpu_priority` | `"below_normal"` | CPU priority of the recorder, so a CPU-bound game always wins. Set `"normal"` if you ever see dropped frames while your CPU is maxed out. |
-| `gpu_priority` | `"high"` | GPU scheduling priority of the recorder's small GPU jobs. `"high"` keeps clips smooth even when a game maxes out the GPU. `"normal"` takes the least performance from a GPU-bound game (try it if a benchmark score drops while recording), but under a heavy GPU load the recorder may fall behind and repeat frames. Capture restarts automatically when you change it. |
 | `hdr_paper_white_nits` | `0` | Brightness treated as SDR white when converting HDR clips. `0` = use Windows' "SDR content brightness" setting. Raise it (try 250-300) to darken HDR clips, lower it to brighten them. |
 | `debug_log` | `false` | Write `%APPDATA%\LuxReplay\luxreplay.log`. Restart LuxReplay after changing it. Leave off normally; nothing is logged or formatted while it is off. |
 

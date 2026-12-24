@@ -226,7 +226,13 @@ impl eframe::App for Settings {
 
                 ui.label("Save folder");
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.save_dir).desired_width(250.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.cfg.save_dir).desired_width(180.0));
+                    if ui.button("Browse...").clicked() {
+                        if let Some(dir) = crate::folderpick::pick_folder(&self.cfg.save_dir) {
+                            self.cfg.save_dir = dir;
+                        }
+                        ctx.request_repaint();
+                    }
                 });
                 ui.end_row();
 
@@ -265,6 +271,36 @@ impl eframe::App for Settings {
                         );
                     }
                 });
+                ui.end_row();
+
+                ui.label("CPU priority");
+                egui::ComboBox::from_id_salt("cpu_prio")
+                    .selected_text(self.cfg.cpu_priority.label())
+                    .width(250.0)
+                    .show_ui(ui, |ui| {
+                        for p in CpuPriority::ALL {
+                            ui.selectable_value(&mut self.cfg.cpu_priority, p, p.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Below normal keeps a CPU-heavy game in front of the recorder.\nChoose Normal if clips drop frames while your CPU is maxed out.",
+                    );
+                ui.end_row();
+
+                ui.label("GPU priority");
+                egui::ComboBox::from_id_salt("gpu_prio")
+                    .selected_text(self.cfg.gpu_priority.label())
+                    .width(250.0)
+                    .show_ui(ui, |ui| {
+                        for p in GpuPriority::ALL {
+                            ui.selectable_value(&mut self.cfg.gpu_priority, p, p.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "High keeps clips smooth even when a game maxes out the GPU.\nNormal takes the least performance from the game, but the recorder may repeat frames under a heavy GPU load.",
+                    );
                 ui.end_row();
 
                 ui.label("Feedback");

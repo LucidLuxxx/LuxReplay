@@ -92,6 +92,17 @@ pub enum CpuPriority {
     Normal,
 }
 
+impl CpuPriority {
+    pub const ALL: [CpuPriority; 2] = [CpuPriority::BelowNormal, CpuPriority::Normal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CpuPriority::BelowNormal => "Below normal (default)",
+            CpuPriority::Normal => "Normal",
+        }
+    }
+}
+
 /// GPU scheduling priority of the recorder's own (small) GPU jobs.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -104,6 +115,15 @@ pub enum GpuPriority {
 }
 
 impl GpuPriority {
+    pub const ALL: [GpuPriority; 2] = [GpuPriority::High, GpuPriority::Normal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GpuPriority::High => "High (default)",
+            GpuPriority::Normal => "Normal",
+        }
+    }
+
     /// Value for IDXGIDevice::SetGPUThreadPriority (range -7..=7, 0 = default).
     pub fn dxgi_value(self) -> i32 {
         match self {
@@ -522,5 +542,18 @@ mod tests {
         let (c, problems) = Config::parse_lenient("");
         assert_eq!(c, Config::default());
         assert!(problems.is_empty());
+    }
+
+    #[test]
+    fn priority_dropdowns_cover_every_choice_with_distinct_labels() {
+        let cpu: Vec<_> = CpuPriority::ALL.iter().map(|p| p.label()).collect();
+        let gpu: Vec<_> = GpuPriority::ALL.iter().map(|p| p.label()).collect();
+        assert_eq!(cpu.len(), 2);
+        assert_eq!(gpu.len(), 2);
+        assert_ne!(cpu[0], cpu[1]);
+        assert_ne!(gpu[0], gpu[1]);
+        // The entry marked "(default)" is the real default.
+        assert!(Config::default().cpu_priority.label().contains("default"));
+        assert!(Config::default().gpu_priority.label().contains("default"));
     }
 }

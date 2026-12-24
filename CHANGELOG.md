@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2
+- Settings: a **Browse...** button next to the save folder opens the normal Windows folder picker.
+- Settings: **CPU priority** and **GPU priority** are now dropdowns (they were `config.toml`-only options).
+
 ## 1.1.0
 - A wrong value or typo in `config.toml` now only resets that one setting instead of all of them, and Settings lists what it ignored.
 - New advanced option `gpu_priority` (`"high"` by default, `"normal"` to cost a GPU-bound game the least).
