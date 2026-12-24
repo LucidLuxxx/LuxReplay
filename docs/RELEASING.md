@@ -12,10 +12,15 @@
 4. **Try both:** run the portable exe, save a clip and check it has picture and sound (VLC is the most
    forgiving player). Then run the installer, check the Start menu entry and the uninstaller in
    *Settings > Apps*. Quit any running copy of LuxReplay first.
-5. **Portable zip and checksums:** put the exe in a zip named `LuxReplay-Portable.zip` (for example
-   `powershell Compress-Archive -Path target\release\LuxReplay.exe -DestinationPath dist\LuxReplay-Portable.zip -Force`).
+5. **Portable zip and checksums:** put the exe in a zip named `LuxReplay-Portable-x.y.z.zip` (for example
+   `powershell Compress-Archive -Path target\release\LuxReplay.exe -DestinationPath dist\LuxReplay-Portable-x.y.z.zip -Force`).
    `build-installer.bat` prints the SHA-256 of the installer and the exe at the end; to hash the zip too run
-   `certutil -hashfile dist\LuxReplay-Portable.zip SHA256`. Paste them in the release notes.
+   `certutil -hashfile dist\LuxReplay-Portable-x.y.z.zip SHA256`. Paste them in the release notes.
+
+   **Always put `SHA256` at the end of the `certutil` command.** Without it certutil prints a SHA-1
+   (40 characters), which does not match what the notes claim. A SHA-256 is 64 characters long.
+   After uploading, compare your hashes with the `sha256:` value GitHub shows next to each file on the
+   release page; they must be identical.
 6. **Tag and push:**
    ```
    git add -A
@@ -24,7 +29,7 @@
    git push origin main --tags
    ```
 7. **Create the release** on GitHub: *Releases > Draft a new release*, choose the tag, drag
-   **both** `dist\LuxReplay-Setup-x.y.z.exe` and `dist\LuxReplay-Portable.zip` into the assets box,
+   **both** `dist\LuxReplay-Setup-x.y.z.exe` and `dist\LuxReplay-Portable-x.y.z.zip` into the assets box,
    give the release the title `LuxReplay vX.Y.Z`, and paste the notes below.
 
 Keep the `AppId` GUID in `installer\LuxReplay.iss` the same in every release: it is how Windows knows a
@@ -37,7 +42,7 @@ new installer is an upgrade of the old one.
 
 <what's new, 2-5 bullet points>
 
-**Download `LuxReplay-Setup-X.Y.Z.exe` (installer, recommended) or `LuxReplay-Portable.zip` (unzip and run, no install).**
+**Download `LuxReplay-Setup-X.Y.Z.exe` (installer, recommended) or `LuxReplay-Portable-X.Y.Z.zip` (unzip and run, no install).**
 LuxReplay lives in the system tray. Default hotkey: Ctrl+Shift+F10.
 
 Windows SmartScreen may say "Windows protected your PC" because the files are not code-signed:
@@ -46,5 +51,5 @@ click *More info*, then *Run anyway*.
 Needs Windows 10 (2004+) or 11 and a GPU with a hardware H.264 encoder (NVIDIA tested; AMD and Intel untested).
 
 SHA-256 (installer): <paste>
-SHA-256 (portable zip): <paste>
+SHA-256 (portable zip): <paste, 64 characters>
 ```
