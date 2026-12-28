@@ -9,14 +9,15 @@ use crate::mux::{self, AudioParams, VideoParams};
 use crate::pacer::Pacer;
 use crate::ring::{AudioRing, Packet, VideoRing, HNS};
 use bytes::Bytes;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, GetCurrentThread, SetThreadPriority, SetWaitableTimer, WaitForSingleObject,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS,
@@ -246,6 +247,33 @@ fn dec(counter: &AtomicUsize, n: usize) {
     let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(n)));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameChoice {
+    Previous,
+    Pending(usize),
+}
+
+fn closest_frame(
+    previous_pts: Option<i64>,
+    pending: &[capture::FrameJob],
+    tick: i64,
+) -> Option<FrameChoice> {
+    let mut best: Option<((u64, bool, i64), FrameChoice)> = None;
+    let mut consider = |pts: i64, choice: FrameChoice| {
+        let key = (pts.abs_diff(tick), pts > tick, pts);
+        if best.as_ref().map_or(true, |(old, _)| key < *old) {
+            best = Some((key, choice));
+        }
+    };
+    if let Some(pts) = previous_pts {
+        consider(pts, FrameChoice::Previous);
+    }
+    for (index, job) in pending.iter().enumerate() {
+        consider(job.pts, FrameChoice::Pending(index));
+    }
+    best.map(|(_, choice)| choice)
+}
+
 fn encode_loop(
     enc: SendCom<VideoEncoder>,
     rx: Receiver<FrameJob>,
@@ -260,19 +288,19 @@ fn encode_loop(
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
     let mut stats_at = Instant::now();
-    let mut stats_prev = [0u64; 5];
+    let mut stats_prev = [0u64; 6];
     let mut stats_frames_prev = 0u64;
     let mut enc = enc.0;
     let mut outs = Vec::new();
     let mut incoming: Vec<FrameJob> = Vec::new(); // reused every tick instead of allocating a new Vec
+    let mut pending: VecDeque<FrameJob> = VecDeque::new();
     let mut frames_out = 0u64;
     let mut checked_header = false;
 
-    // Constant-frame-rate pacing: at every tick the encoder gets the newest captured frame, or
-    // the previous one again if the screen hasn't changed (see pacer.rs).
+    // Output stays on the CFR grid; its two-frame delay gives capture time to deliver candidates.
     let mut pacer = Pacer::new(shared.fps);
     let sleeper = Sleeper::new();
-    let mut latest: Option<FrameJob> = None;
+    let mut last_frame: Option<FrameJob> = None;
     let mut last_fed_src: i64 = i64::MIN; // capture time of the frame used for the previous tick
 
     'run: loop {
@@ -291,10 +319,7 @@ fn encode_loop(
         }
         for j in incoming.drain(..) {
             pacer.on_frame(j.pts);
-            // The previous newest frame is superseded: its slot is free to be reused by capture.
-            if latest.replace(j).is_some() {
-                dec(&inflight, 1);
-            }
+            pending.push_back(j);
         }
 
         if let Err(e) = enc.pump(&mut outs) {
@@ -303,7 +328,36 @@ fn encode_loop(
         }
         let now = crate::audio::now_hns();
         while enc.wants_input() {
-            let (Some(job), Some(t)) = (latest.as_ref(), pacer.peek(now)) else { break };
+            let Some(t) = pacer.peek(now) else { break };
+            let pending_slice = pending.make_contiguous();
+            let Some(choice) =
+                closest_frame(last_frame.as_ref().map(|job| job.pts), pending_slice, t)
+            else {
+                break;
+            };
+            let job = match choice {
+                FrameChoice::Previous => {
+                    let pts = last_frame.as_ref().unwrap().pts;
+                    while pending.front().map_or(false, |frame| frame.pts <= pts) {
+                        pending.pop_front();
+                        dec(&inflight, 1);
+                        stats.superseded.fetch_add(1, Ordering::Relaxed);
+                    }
+                    last_frame.as_ref().unwrap()
+                }
+                FrameChoice::Pending(index) => {
+                    for _ in 0..index {
+                        pending.pop_front();
+                        dec(&inflight, 1);
+                        stats.superseded.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let selected = pending.pop_front().unwrap();
+                    if last_frame.replace(selected).is_some() {
+                        dec(&inflight, 1);
+                    }
+                    last_frame.as_ref().unwrap()
+                }
+            };
             if let Err(e) = enc.feed(&nv12.textures[job.slot], t) {
                 crate::log!("encoder rejected a frame: {}", e);
                 break 'run;
@@ -326,17 +380,19 @@ fn encode_loop(
                 stats.dropped_busy.load(Ordering::Relaxed),
                 pacer.skipped,
                 stats.duplicated.load(Ordering::Relaxed),
+                stats.superseded.load(Ordering::Relaxed),
             ];
             let secs = stats_at.elapsed().as_secs_f64();
             let per = |i: usize| (now_stats[i] - stats_prev[i]) as f64 / secs;
             crate::log!(
-                "frames/s over {:.0}s: windows delivered {:.1}, captured {:.1}, dropped (backlog) {:.1}, skipped ticks {:.1}, repeated {:.1}, encoded {:.1}",
+                "frames/s over {:.0}s: windows delivered {:.1}, captured {:.1}, dropped (backlog) {:.1}, skipped ticks {:.1}, repeated {:.1}, superseded (never encoded) {:.1}, encoded {:.1}",
                 secs,
                 per(0),
                 per(1),
                 per(2),
                 per(3),
                 per(4),
+                per(5),
                 (frames_out - stats_frames_prev) as f64 / secs
             );
             stats_prev = now_stats;
@@ -387,4 +443,39 @@ fn encode_loop(
     }
     enc.shutdown();
     crate::log!("encode thread finished ({} frames encoded)", frames_out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_the_nearest_capture_including_late_arrivals_at_common_rates() {
+        for fps in [30, 60, 120] {
+            let interval = crate::ring::HNS / fps;
+            let tick = 20 * interval;
+            let pending = [
+                capture::FrameJob {
+                    slot: 0,
+                    pts: tick - interval / 5,
+                },
+                capture::FrameJob {
+                    slot: 1,
+                    pts: tick + interval / 2,
+                },
+                capture::FrameJob {
+                    slot: 2,
+                    pts: tick + interval,
+                },
+            ];
+            assert_eq!(closest_frame(None, &pending, tick), Some(FrameChoice::Pending(0)), "{fps} fps");
+
+            let previous = tick - interval / 3;
+            assert_eq!(
+                closest_frame(Some(previous), &pending[1..], tick),
+                Some(FrameChoice::Previous),
+                "{fps} fps should repeat the closest earlier capture"
+            );
+        }
+    }
 }

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use windows::core::{s, Error, IInspectable, Interface, Result, BOOL, PCSTR};
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -43,6 +43,8 @@ pub struct Stats {
     pub kept: std::sync::atomic::AtomicU64,
     /// Dropped because the encoder had too many frames outstanding.
     pub dropped_busy: std::sync::atomic::AtomicU64,
+    /// Captured frames that were superseded before reaching the encoder.
+    pub superseded: std::sync::atomic::AtomicU64,
     /// Output frames that re-used the previous capture because the screen hadn't changed.
     pub duplicated: std::sync::atomic::AtomicU64,
 }
@@ -665,8 +667,9 @@ impl Capture {
                 return Ok(());
             }
             st.next_due += interval;
-            if pts > st.next_due {
-                st.next_due = pts + interval;
+            if pts >= st.next_due {
+                let missed = (pts - st.next_due) / interval + 1;
+                st.next_due += missed * interval;
             }
             if inflight.load(Ordering::Relaxed) >= MAX_INFLIGHT {
                 stats.dropped_busy.fetch_add(1, Ordering::Relaxed);
@@ -707,6 +710,7 @@ impl Capture {
         let session = frame_pool.CreateCaptureSession(&src.item)?;
         let _ = session.SetIsCursorCaptureEnabled(cursor);
         let _ = session.SetIsBorderRequired(false); // Windows 11: no yellow capture border
+        let _ = session.SetMinUpdateInterval(TimeSpan { duration: 10_000 });
         session.StartCapture()?;
         Ok(Capture { session, pool: frame_pool, token, nv12, warning })
     }

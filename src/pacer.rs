@@ -4,7 +4,7 @@
 //! nothing new arrived (a "duplicate"), so the file is a true constant-rate video, like OBS makes.
 //!
 //! Ticks sit on an exact grid `base + k / fps` (computed with integer maths, so no drift), and
-//! are emitted slightly after their time so a frame captured right on the tick has arrived.
+//! are emitted two frame intervals after their time so the closest captured frame is available.
 
 pub const HNS: i64 = 10_000_000;
 
@@ -23,7 +23,7 @@ impl Pacer {
     pub fn new(fps: u32) -> Self {
         let fps = fps.max(1) as i64;
         let interval = HNS / fps;
-        Pacer { fps, delay: interval / 4, stall: (4 * interval).max(HNS / 10), base: None, k: 0, skipped: 0 }
+        Pacer { fps, delay: 2 * interval, stall: (4 * interval).max(HNS / 10), base: None, k: 0, skipped: 0 }
     }
 
     /// Tell the pacer a captured frame (with capture time `pts`) has arrived. The first one
@@ -104,7 +104,7 @@ mod tests {
     fn static_screen_still_gets_the_full_frame_rate() {
         // one single frame, then nothing for 10 s (an idle desktop)
         let (ts, _) = simulate(60, 10, |ms| ms == 0);
-        assert!((ts.len() as i64 - 600).abs() <= 1, "{} frames", ts.len());
+        assert!((ts.len() as i64 - 598).abs() <= 1, "{} frames", ts.len());
         assert_even(&ts, 60);
     }
 
@@ -112,10 +112,10 @@ mod tests {
     fn busy_source_is_paced_down_to_the_target() {
         // 144 Hz source (roughly) feeding a 60 fps recording
         let (ts, _) = simulate(60, 10, |ms| ms % 7 == 0);
-        assert!((ts.len() as i64 - 600).abs() <= 1, "{} frames", ts.len());
+        assert!((ts.len() as i64 - 598).abs() <= 1, "{} frames", ts.len());
         assert_even(&ts, 60);
         let (ts, _) = simulate(120, 10, |ms| ms % 4 == 0);
-        assert!((ts.len() as i64 - 1200).abs() <= 1, "{} frames", ts.len());
+        assert!((ts.len() as i64 - 1198).abs() <= 1, "{} frames", ts.len());
         assert_even(&ts, 120);
     }
 
@@ -168,10 +168,10 @@ mod tests {
         assert!(p.peek(123).is_none());
         assert!(p.wait_hns(123).is_none());
         p.on_frame(1_000_000_000);
-        // first tick is due at base + interval/4 = ~4.2 ms after the first frame
+        // First tick waits two frame intervals for a captured frame near its timestamp.
         assert!(p.peek(1_000_000_000).is_none());
         let w = p.wait_hns(1_000_000_000).unwrap();
-        assert!((30_000..=50_000).contains(&w), "{w}");
-        assert!(p.peek(1_000_000_000 + 50_000).is_some());
+        assert!((330_000..=340_000).contains(&w), "{w}");
+        assert!(p.peek(1_000_000_000 + 340_000).is_some());
     }
 }
