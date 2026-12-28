@@ -1,7 +1,7 @@
 //! The always-running part: hidden window + tray icon + global hotkey. It never loads any GUI
 //! toolkit; "Settings" launches this same exe with --settings in its own short-lived process.
 
-use crate::config::{Config, CpuPriority};
+use crate::config::{Config, CpuPriority, GpuPriority};
 use crate::hotkey;
 use crate::pipeline::Pipeline;
 use crate::util;
@@ -10,7 +10,20 @@ use std::time::SystemTime;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, GetPriorityClass, ProcessPowerThrottling, SetPriorityClass,
+    SetProcessInformation, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+};
+use windows::Wdk::Graphics::Direct3D::{
+    D3DKMTGetProcessSchedulingPriorityClass, D3DKMTSetProcessSchedulingPriorityClass,
+    D3DKMT_SCHEDULINGPRIORITYCLASS,
+    D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL, D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL,
+    D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH, D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE,
+    D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::Shell::*;
@@ -253,16 +266,98 @@ fn do_save(hwnd: HWND, st: &mut State) {
     }
 }
 
-/// The recorder runs at Below Normal by default so a CPU-bound game always wins; its capture,
-/// encode and audio threads are bumped one step inside that class (see pipeline/capture/audio).
+/// Apply the recorder process CPU priority live.
 fn apply_priority(p: CpuPriority) {
-    use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS};
     let class = match p {
+        CpuPriority::Idle => IDLE_PRIORITY_CLASS,
         CpuPriority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
         CpuPriority::Normal => NORMAL_PRIORITY_CLASS,
+        CpuPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
+        CpuPriority::High => HIGH_PRIORITY_CLASS,
+    };
+    let set_result = unsafe { SetPriorityClass(GetCurrentProcess(), class) };
+    let actual = unsafe { GetPriorityClass(GetCurrentProcess()) };
+    let actual_name = match actual {
+        value if value == IDLE_PRIORITY_CLASS.0 => "Idle",
+        value if value == BELOW_NORMAL_PRIORITY_CLASS.0 => "Below Normal",
+        value if value == NORMAL_PRIORITY_CLASS.0 => "Normal",
+        value if value == ABOVE_NORMAL_PRIORITY_CLASS.0 => "Above Normal",
+        value if value == HIGH_PRIORITY_CLASS.0 => "High",
+        0 => "unavailable",
+        _ => "unknown",
+    };
+    match (set_result, actual) {
+        (Ok(()), value) if value == class.0 => {
+            crate::log!("CPU priority: requested {:?}; SetPriorityClass succeeded; Windows reports {}", p, actual_name);
+        }
+        (Ok(()), 0) => crate::log!("CPU priority: requested {:?}; SetPriorityClass succeeded, but GetPriorityClass failed", p),
+        (Ok(()), _) => crate::log!("CPU priority: requested {:?}; SetPriorityClass succeeded, but Windows reports {} (0x{:08X})", p, actual_name, actual),
+        (Err(e), _) => crate::log!("CPU priority: requested {:?}; SetPriorityClass failed: {}; Windows reports {} (0x{:08X})", p, e, actual_name, actual),
+    }
+}
+
+fn opt_out_of_power_throttling() {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
     };
     unsafe {
-        let _ = SetPriorityClass(GetCurrentProcess(), class);
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &state as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+fn apply_gpu_priority(p: GpuPriority) {
+    let class: D3DKMT_SCHEDULINGPRIORITYCLASS = match p {
+        GpuPriority::Idle => D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE,
+        GpuPriority::BelowNormal => D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL,
+        GpuPriority::Normal => D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL,
+        GpuPriority::AboveNormal => D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL,
+        GpuPriority::High => D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH,
+    };
+    let status = unsafe {
+        D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), class)
+    };
+    if status.0 < 0 {
+        crate::log!(
+            "GPU process priority: requested {:?}; D3DKMT setter failed with NTSTATUS 0x{:08X} (often access denied without elevation)",
+            p,
+            status.0 as u32
+        );
+    } else {
+        let mut actual = D3DKMT_SCHEDULINGPRIORITYCLASS::default();
+        let read_status = unsafe {
+            D3DKMTGetProcessSchedulingPriorityClass(GetCurrentProcess(), &mut actual)
+        };
+        if read_status.0 < 0 {
+            crate::log!(
+                "GPU process priority: requested {:?}; setter succeeded; readback failed with NTSTATUS 0x{:08X}",
+                p,
+                read_status.0 as u32
+            );
+        } else {
+            let actual_name = match actual {
+                D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE => "Idle",
+                D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL => "Below Normal",
+                D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL => "Normal",
+                D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL => "Above Normal",
+                D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH => "High",
+                _ => "unknown",
+            };
+            crate::log!(
+                "GPU process priority: requested {:?}; D3DKMT setter succeeded; Windows reports {} ({}){}",
+                p,
+                actual_name,
+                actual.0,
+                if actual == class { "" } else { " (mismatch)" }
+            );
+        }
     }
 }
 
@@ -273,6 +368,9 @@ fn reload_config(hwnd: HWND, st: &mut State) {
     }
     if new.cpu_priority != st.cfg.cpu_priority {
         apply_priority(new.cpu_priority);
+    }
+    if new.gpu_priority != st.cfg.gpu_priority {
+        apply_gpu_priority(new.gpu_priority);
     }
     let restart = new.needs_restart(&st.cfg);
     st.cfg = new;
@@ -482,7 +580,9 @@ pub fn run(autostart: bool) {
         .expect("create window");
 
         let cfg = Config::load();
+        opt_out_of_power_throttling();
         apply_priority(cfg.cpu_priority);
+        apply_gpu_priority(cfg.gpu_priority);
         if !std::path::Path::new(&crate::config::config_path()).exists() {
             let _ = cfg.save();
         }

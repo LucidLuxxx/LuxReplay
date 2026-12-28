@@ -284,7 +284,7 @@ impl eframe::App for Settings {
                     })
                     .response
                     .on_hover_text(
-                        "Below normal keeps a CPU-heavy game in front of the recorder.\nChoose Normal if clips drop frames while your CPU is maxed out.",
+                        "Normal is the Windows default and balances the recorder with games.\nAbove Normal and High favor recording under CPU-heavy load.",
                     );
                 ui.end_row();
 
@@ -299,7 +299,7 @@ impl eframe::App for Settings {
                     })
                     .response
                     .on_hover_text(
-                        "High keeps clips smooth even when a game maxes out the GPU.\nNormal takes the least performance from the game, but the recorder may repeat frames under a heavy GPU load.",
+                        "Normal is the Windows default.\nHigh favors recording over a GPU-heavy game; lower levels favor game performance.",
                     );
                 ui.end_row();
 

@@ -16,10 +16,12 @@ use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
-    CreateWaitableTimerExW, GetCurrentThread, SetThreadPriority, SetWaitableTimer, WaitForSingleObject,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateWaitableTimerExW,
+    GetCurrentThread, SetThreadPriority, SetWaitableTimer, WaitForSingleObject,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS,
 };
 
@@ -58,6 +60,37 @@ impl Drop for Sleeper {
         if let Some(t) = self.timer {
             unsafe {
                 let _ = CloseHandle(t);
+            }
+        }
+    }
+}
+
+struct MmcssGuard {
+    handle: Option<HANDLE>,
+}
+
+impl MmcssGuard {
+    fn register(task: windows::core::PCWSTR, label: &str) -> Self {
+        let mut task_index = 0u32;
+        let handle = match unsafe { AvSetMmThreadCharacteristicsW(task, &mut task_index) } {
+            Ok(handle) => {
+                crate::log!("MMCSS {} registration succeeded (task index {})", label, task_index);
+                Some(handle)
+            }
+            Err(e) => {
+                crate::log!("MMCSS {} registration failed: {}", label, e);
+                None
+            }
+        };
+        MmcssGuard { handle }
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle {
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(handle);
             }
         }
     }
@@ -283,10 +316,15 @@ fn encode_loop(
     inflight: Arc<AtomicUsize>,
     stats: Arc<Stats>,
 ) {
-    unsafe {
+    let thread_priority = unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)
+    };
+    match thread_priority {
+        Ok(()) => crate::log!("encode thread priority: SetThreadPriority(Above Normal) succeeded"),
+        Err(e) => crate::log!("encode thread priority: SetThreadPriority(Above Normal) failed: {}", e),
     }
+    let _mmcss = MmcssGuard::register(w!("Playback"), "Playback");
     let mut stats_at = Instant::now();
     let mut stats_prev = [0u64; 6];
     let mut stats_frames_prev = 0u64;

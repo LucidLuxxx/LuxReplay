@@ -309,12 +309,43 @@ pub fn open_source(index: u32, gpu_priority: crate::config::GpuPriority) -> Resu
     }
     let device = device.ok_or_else(|| fail("no D3D11 device"))?;
     let context = context.ok_or_else(|| fail("no D3D11 context"))?;
-    // Our GPU work is tiny. By default it jumps the queue so a busy game can't delay it (OBS does
-    // the same); `gpu_priority = "normal"` leaves it in line with everything else instead.
+    // Set the GPU thread priority for this D3D device. The process-wide D3DKMT scheduling class
+    // is applied independently by the always-running app.
     if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
-        unsafe {
-            let _ = dxgi.SetGPUThreadPriority(gpu_priority.dxgi_value());
+        let set_result = unsafe { dxgi.SetGPUThreadPriority(gpu_priority.dxgi_value()) };
+        let actual = unsafe { dxgi.GetGPUThreadPriority() };
+        match (set_result, actual) {
+            (Ok(()), Ok(value)) if value == gpu_priority.dxgi_value() => {
+                crate::log!(
+                    "GPU device thread priority: requested {:?} ({}); SetGPUThreadPriority succeeded; DXGI reports {}",
+                    gpu_priority,
+                    gpu_priority.dxgi_value(),
+                    value
+                );
+            }
+            (Ok(()), Ok(value)) => crate::log!(
+                "GPU device thread priority: requested {:?} ({}); setter succeeded, but DXGI reports {}",
+                gpu_priority,
+                gpu_priority.dxgi_value(),
+                value
+            ),
+            (Err(e), Ok(value)) => crate::log!(
+                "GPU device thread priority: requested {:?} ({}); setter failed: {}; DXGI reports {}",
+                gpu_priority,
+                gpu_priority.dxgi_value(),
+                e,
+                value
+            ),
+            (set_result, Err(read_error)) => crate::log!(
+                "GPU device thread priority: requested {:?} ({}); setter {}; DXGI readback failed: {}",
+                gpu_priority,
+                gpu_priority.dxgi_value(),
+                match set_result { Ok(()) => "succeeded".to_string(), Err(e) => format!("failed: {e}") },
+                read_error
+            ),
         }
+    } else {
+        crate::log!("GPU device thread priority: couldn't query IDXGIDevice; no DXGI priority applied");
     }
     // Required because Media Foundation and the capture callback share this device.
     let mt: ID3D11Multithread = context.cast()?;

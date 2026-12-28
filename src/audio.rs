@@ -10,11 +10,15 @@ use bytes::Bytes;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::{Result, GUID};
+use windows::core::{w, Result, GUID};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+};
 
 const RATE: i64 = 48_000;
 const CHANNELS: u32 = 2;
@@ -121,17 +125,53 @@ impl AacEncoder {
     }
 }
 
+struct MmcssGuard {
+    handle: Option<HANDLE>,
+}
+
+impl MmcssGuard {
+    fn register(task: windows::core::PCWSTR, label: &str) -> Self {
+        let mut task_index = 0u32;
+        let handle = match unsafe { AvSetMmThreadCharacteristicsW(task, &mut task_index) } {
+            Ok(handle) => {
+                crate::log!("MMCSS {} registration succeeded (task index {})", label, task_index);
+                Some(handle)
+            }
+            Err(e) => {
+                crate::log!("MMCSS {} registration failed: {}", label, e);
+                None
+            }
+        };
+        MmcssGuard { handle }
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle {
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(handle);
+            }
+        }
+    }
+}
+
 pub fn spawn(shared: Arc<Shared>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("audio".into())
         .spawn(move || {
-            unsafe {
+            let thread_priority = unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                let _ = windows::Win32::System::Threading::SetThreadPriority(
+                windows::Win32::System::Threading::SetThreadPriority(
                     windows::Win32::System::Threading::GetCurrentThread(),
                     windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
-                );
+                )
+            };
+            match thread_priority {
+                Ok(()) => crate::log!("audio thread priority: SetThreadPriority(Above Normal) succeeded"),
+                Err(e) => crate::log!("audio thread priority: SetThreadPriority(Above Normal) failed: {}", e),
             }
+            let _mmcss = MmcssGuard::register(w!("Pro Audio"), "Pro Audio");
             let mut failures = 0u32;
             while !stop.load(Ordering::Relaxed) {
                 match run_session(&shared, &stop) {
