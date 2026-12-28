@@ -1,14 +1,19 @@
 # Changelog
 
 ## 1.1.2
+
 - Settings: a **Browse...** button next to the save folder opens the normal Windows folder picker.
-- Settings: **CPU priority** and **GPU priority** are now dropdowns (they were `config.toml`-only options).
+- Settings: **CPU priority** and **GPU priority** are dropdowns with five levels each, from Idle to High. Normal is now the default for new configurations.
+- Improved capture scheduling and frame pacing by selecting the closest available captured frame for each output frame.
+- Improved audio-thread scheduling for more consistent audio capture.
 
 ## 1.1.0
+
 - A wrong value or typo in `config.toml` now only resets that one setting instead of all of them, and Settings lists what it ignored.
 - New advanced option `gpu_priority` (`"high"` by default, `"normal"` to cost a GPU-bound game the least).
 
 ## 1.0.0
+
 First public release.
 
 - Rolling replay buffer (5 s to 5 min) held in RAM as encoded video; hotkey saves it to MP4 without re-encoding.

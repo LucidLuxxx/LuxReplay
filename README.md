@@ -5,9 +5,10 @@ nothing else: it keeps the last few minutes of your screen and audio in RAM, and
 hotkey it saves that footage to an MP4. Nothing is written to disk until you press the key.
 
 - **Light on your game.** Screen capture, scaling and H.264 encoding all happen on the GPU's hardware
-  encoder (NVENC / AMF / Quick Sync). Only the *compressed* video is kept in RAM, and saving just
-  copies it into an MP4 with no re-encoding.
-- **Small.** A single `LuxReplay.exe`, no installer, no background services. It sits in the system tray.
+  encoder (NVENC / AMF / Quick Sync). Encoded video and audio stay in RAM until you save; saving
+  copies them into an MP4 with no re-encoding.
+- **Small.** One `LuxReplay.exe`, no background services. It sits in the system tray and is available
+  as either an installer or a portable download.
 - **HDR friendly.** If your monitor is in HDR mode, clips are converted to SDR on the GPU so they don't
   look washed out (same idea as OBS's "Force SDR").
 - **One audio track.** Game/desktop sound and your microphone are mixed into a single track, with a
@@ -22,7 +23,7 @@ On the [Releases](../../releases) page there are two downloads. Pick one:
 - **`LuxReplay-Setup-x.y.z.exe`, the installer (recommended).** Installs for your user account, with no
   administrator prompt, adds a Start menu entry and an uninstaller in *Settings > Apps*. Updating is
   just running a newer installer.
-- **`LuxReplay-Portable.zip`, the portable version.** No installation: unzip it into a folder of its own (for
+- **`LuxReplay-Portable-x.y.z.zip`, the portable version.** No installation: unzip it into a folder of its own (for
   example `C:\Tools\LuxReplay\`) and double-click `LuxReplay.exe`. Delete the folder to remove it.
 
 Then:
@@ -39,6 +40,7 @@ that records the screen and registers a hotkey; the full source is in this repos
 check it or build it yourself.
 
 ### Requirements
+
 - Windows 10 (version 2004 or newer) or Windows 11, 64-bit. Windows 11 is recommended: on some Windows 10
   versions Windows draws a yellow border around the captured screen.
 - A GPU with a hardware H.264 encoder and its current driver. It was developed and tested on an
@@ -53,7 +55,7 @@ Open Settings by double-clicking the tray icon (or right-click, then Settings). 
 Changes take effect within a couple of seconds; the recorder restarts its buffer when a change needs it.
 
 | Setting | What it does |
-|---|---|
+| --- | --- |
 | Replay length | How much footage a save keeps, 5 seconds to 5 minutes. Longer = more RAM. |
 | Resolution | Output size of the clips. Default is **Native** (your monitor's resolution); lower options scale down on the GPU. Clips are never upscaled. |
 | Quality | Bitrate preset: Low, Medium, High, Ultra. The window shows the estimated clip size and RAM use. |
@@ -67,22 +69,24 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 | Cursor | Show the mouse cursor in clips. |
 | HDR | Convert HDR to SDR so clips look right (on by default; only does anything while the monitor is in HDR mode). |
 | Startup | Start LuxReplay when you sign in or unlock your PC (creates a Task Scheduler task; unticking removes it). |
-| CPU priority | Below normal (default) keeps a CPU-heavy game in front of the recorder; choose Normal if clips drop frames while your CPU is maxed out. Applied within a couple of seconds. |
-| GPU priority | High (default) keeps clips smooth even when a game maxes out the GPU. Normal takes the least performance from the game (try it if a benchmark score drops while recording), but under a heavy GPU load the recorder may fall behind and repeat frames. Capture restarts automatically when you change it. |
+| CPU priority | Normal by default. Choose Idle or Below normal to favor other apps, or Above normal or High to favor the recorder under CPU-heavy load. Applied within a couple of seconds. |
+| GPU priority | Normal by default. Lower levels favor a GPU-heavy game; higher levels favor recording when the GPU is busy. Capture restarts automatically when you change it. |
 | Feedback | Beep when a clip is saved or when recording is paused / resumed. |
 
 ### Tray menu
+
 Save now, Settings, Open clips folder, Pause recording, Exit. A paused recorder stays paused after you
 exit and restart LuxReplay (or restart the PC) until you un-pause it from the same menu.
 
 ### Advanced options (`config.toml`)
+
 Settings are stored in `%APPDATA%\LuxReplay\config.toml`. A few options have no checkbox. Edit the
 file in Notepad; the recorder notices the change within a couple of seconds.
 A value LuxReplay doesn't recognise (or a mistyped key) only resets that one setting to its default, and
 the Settings window lists what it ignored; press Apply there to rewrite the file with valid values.
 
 | Key | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `hdr_paper_white_nits` | `0` | Brightness treated as SDR white when converting HDR clips. `0` = use Windows' "SDR content brightness" setting. Raise it (try 250-300) to darken HDR clips, lower it to brighten them. |
 | `debug_log` | `false` | Write `%APPDATA%\LuxReplay\luxreplay.log`. Restart LuxReplay after changing it. Leave off normally; nothing is logged or formatted while it is off. |
 
@@ -124,6 +128,7 @@ then look at `%APPDATA%\LuxReplay\luxreplay.log`. It records which encoder was c
 Attach it if you open an issue.
 
 ## Uninstall
+
 **Installed with the installer:** *Settings > Apps > Installed apps > LuxReplay > Uninstall*. It stops
 LuxReplay, removes the startup entry if you had one, and asks whether to delete your settings too.
 
@@ -137,7 +142,7 @@ Your saved clips are never deleted.
 You need [Rust](https://rustup.rs) and the Visual Studio Build Tools with the **Desktop development with C++**
 workload (it includes the Windows SDK, which is used to embed the icon).
 
-```
+```text
 git clone https://github.com/LucidLuxxx/LuxReplay.git
 cd LuxReplay
 build.bat
@@ -151,7 +156,7 @@ Windows install without the Visual C++ Redistributable.
 ### How it works
 
 | Part | File | Notes |
-|---|---|---|
+| --- | --- | --- |
 | Screen capture | `src/capture.rs` | Windows Graphics Capture; frames stay on the GPU. The D3D11 video processor scales and converts to NV12; HDR is tone-mapped by a small pixel shader (`src/hdr.rs` holds the reference math). |
 | Frame pacing | `src/pacer.rs` | Fixed-rate tick grid for constant-frame-rate output. |
 | Video encode | `src/encoder.rs` | Hardware H.264 through a Media Foundation transform, fed GPU textures directly. |
