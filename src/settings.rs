@@ -192,6 +192,8 @@ struct Settings {
     status: String,
     /// The setting the open tip is about.
     tip: Option<Topic>,
+    /// The setting changed last, while the mouse button is still down: its tip opens on release.
+    next_tip: Option<Topic>,
     /// Problems found in config.toml when the window opened (bad values, typos), if any.
     config_problems: Vec<String>,
     /// "Start with Windows" lives in Task Scheduler, not in config.toml.
@@ -240,6 +242,7 @@ impl Settings {
             note: String::new(),
             status: String::new(),
             tip: None,
+            next_tip: None,
             config_problems,
             autostart: st.enabled,
             autostart_saved: st.enabled,
@@ -309,6 +312,7 @@ impl Settings {
         self.capturing_hotkey = None;
         self.hotkey_msg.clear();
         self.tip = None;
+        self.next_tip = None;
         self.refit();
         self.note.clear();
         self.status = if self.dirty() {
@@ -376,6 +380,7 @@ impl Settings {
         }
         if close || never {
             self.tip = None;
+            self.next_tip = None;
         }
         if never {
             self.cfg.show_tips = false;
@@ -958,6 +963,12 @@ impl eframe::App for Settings {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl Settings {
+    fn draw(&mut self, ui: &mut egui::Ui) {
         let fill = ui.visuals().panel_fill;
         let frame = |x, y| egui::Frame::new().fill(fill).inner_margin(Margin::symmetric(x, y));
 
@@ -974,6 +985,7 @@ impl eframe::App for Settings {
                     self.page = p;
                     self.capturing_hotkey = None;
                     self.tip = None;
+                    self.next_tip = None;
                 }
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -1024,19 +1036,28 @@ impl eframe::App for Settings {
             ui.heading(self.page.title());
             ui.label(RichText::new(self.page.subtitle()).weak());
             ui.add_space(12.0);
-            egui::ScrollArea::vertical().id_salt(self.page.title()).auto_shrink([false, false]).show(ui, |ui| {
-                // room for the scroll bar
-                egui::Frame::new().inner_margin(Margin { right: 12, ..Margin::ZERO }).show(ui, |ui| match self.page {
-                    Page::Replay => self.replay_page(ui),
-                    Page::Recording => self.recording_page(ui),
-                    Page::Audio => self.audio_page(ui),
-                    Page::Hotkeys => self.hotkeys_page(ui),
-                    Page::General => self.general_page(ui),
+            // egui numbers widgets in the order they are added, so the tip above would give everything
+            // on the page a new id, and a slider being dragged would be let go. A fixed id prevents that.
+            let page_id = egui::Id::unique(("page", self.page.title()));
+            ui.scope_builder(egui::UiBuilder::new().scope_id(page_id), |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    // room for the scroll bar
+                    egui::Frame::new().inner_margin(Margin { right: 12, ..Margin::ZERO }).show(ui, |ui| match self.page {
+                        Page::Replay => self.replay_page(ui),
+                        Page::Recording => self.recording_page(ui),
+                        Page::Audio => self.audio_page(ui),
+                        Page::Hotkeys => self.hotkeys_page(ui),
+                        Page::General => self.general_page(ui),
+                    });
                 });
             });
         });
         if let Some(topic) = advice::changed(&before, &self.cfg) {
-            self.tip = Some(topic);
+            self.next_tip = Some(topic);
+        }
+        // Nothing pops up while a slider is being dragged.
+        if self.next_tip.is_some() && !ui.input(|i| i.pointer.any_down()) {
+            self.tip = self.next_tip.take();
             ui.ctx().request_repaint(); // the tip is drawn before the page
         }
     }
@@ -1097,6 +1118,81 @@ mod tests {
 
     fn table(c: &Config) -> toml::Table {
         toml::to_string(c).unwrap().parse().unwrap()
+    }
+
+    fn settings(ctx: &egui::Context, page: Page) -> Settings {
+        apply_style(ctx);
+        Settings {
+            page,
+            icon: ctx.load_texture("icon", egui::ColorImage::from_rgba_unmultiplied([64, 64], ICON), egui::TextureOptions::LINEAR),
+            cfg: Config::default(),
+            saved: Config::default(),
+            capturing_hotkey: None,
+            hotkey_msg: String::new(),
+            monitors: Vec::new(),
+            has_mic: true,
+            encoders: Vec::new(),
+            probe: None,
+            note: String::new(),
+            status: String::new(),
+            tip: None,
+            next_tip: None,
+            config_problems: Vec::new(),
+            autostart: false,
+            autostart_saved: false,
+            autostart_stale: false,
+            was_focused: true,
+        }
+    }
+
+    /// Draw one frame of the window with these mouse events.
+    fn frame(ctx: &egui::Context, s: &mut Settings, events: Vec<egui::Event>) {
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 740.0)));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| s.draw(ui));
+        out.textures_delta.clear(); // nothing is painted
+    }
+
+    #[test]
+    fn a_tip_never_interrupts_dragging_a_slider() {
+        use egui::{pos2, Event, PointerButton};
+        let ctx = egui::Context::default();
+        let mut s = settings(&ctx, Page::Replay);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        for _ in 0..3 {
+            frame(&ctx, &mut s, Vec::new());
+        }
+        // find the replay length slider: the first place where a click changes the length
+        let old = s.cfg.replay_seconds;
+        let mut y = 60.0;
+        while s.cfg.replay_seconds == old {
+            y += 5.0;
+            assert!(y < 400.0, "no slider found");
+            let pos = pos2(450.0, y);
+            frame(&ctx, &mut s, vec![Event::PointerMoved(pos)]);
+            frame(&ctx, &mut s, vec![button(pos, true)]);
+            if s.cfg.replay_seconds == old {
+                frame(&ctx, &mut s, vec![button(pos, false)]);
+            }
+        }
+        // still held down
+        let mut last = s.cfg.replay_seconds;
+        for x in [470.0, 490.0, 510.0] {
+            frame(&ctx, &mut s, vec![Event::PointerMoved(pos2(x, y))]);
+            frame(&ctx, &mut s, Vec::new());
+            assert!(s.cfg.replay_seconds > last, "the slider follows the mouse");
+            assert!(s.tip.is_none(), "no tip while dragging");
+            last = s.cfg.replay_seconds;
+        }
+        // Even a tip that does appear or go away meanwhile doesn't end the drag.
+        for (x, tip) in [(530.0, Some(Topic::ReplayLength)), (550.0, None)] {
+            s.tip = tip;
+            frame(&ctx, &mut s, Vec::new());
+            frame(&ctx, &mut s, vec![Event::PointerMoved(pos2(x, y))]);
+            assert!(s.cfg.replay_seconds > last, "the tip interrupted the drag");
+            last = s.cfg.replay_seconds;
+        }
+        frame(&ctx, &mut s, vec![button(pos2(550.0, y), false)]);
+        assert!(s.tip == Some(Topic::ReplayLength), "the tip opens on release");
     }
 
     #[test]

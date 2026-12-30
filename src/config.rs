@@ -256,9 +256,11 @@ impl Default for Config {
             file_prefix: "LuxReplay".to_string(),
             replay_seconds: 60,
             hotkey: "Ctrl+Shift+F10".to_string(),
-            pause_hotkey: String::new(),
-            debug_open_hotkey: String::new(),
-            debug_toggle_hotkey: String::new(),
+            // Side by side, and with modifiers so that no game control sets them off. Not F12: Windows
+            // reserves it for debuggers.
+            pause_hotkey: "Ctrl+Shift+F9".to_string(),
+            debug_open_hotkey: "Ctrl+Shift+F7".to_string(),
+            debug_toggle_hotkey: "Ctrl+Shift+F8".to_string(),
             save_dir: default_save_dir(),
             monitor: 0,
             capture_audio: true,
@@ -661,10 +663,13 @@ mod tests {
 
     #[test]
     fn pause_hotkey_is_optional_and_never_equals_the_save_hotkey() {
-        let c = Config::default();
-        assert!(c.pause_hotkey.is_empty());
-        let old: Config = toml::from_str("hotkey = \"Alt+F9\"\n").unwrap();
-        assert!(old.pause_hotkey.is_empty());
+        let mut cleared = Config::parse_lenient("pause_hotkey = \"\"\n").0;
+        cleared.sanitize();
+        assert!(cleared.pause_hotkey.is_empty(), "a removed hotkey stays removed");
+        // someone who already saves clips with what is now the default pause hotkey
+        let mut old = Config::parse_lenient("hotkey = \"Ctrl+Shift+F9\"\n").0;
+        old.sanitize();
+        assert_eq!((old.hotkey.as_str(), old.pause_hotkey.as_str()), ("Ctrl+Shift+F9", ""));
         let mut same = Config { hotkey: "Alt+F9".into(), pause_hotkey: " alt+f9 ".into(), ..Config::default() };
         same.sanitize();
         assert!(same.pause_hotkey.is_empty());
@@ -674,9 +679,22 @@ mod tests {
     }
 
     #[test]
+    fn default_hotkeys_are_valid_different_and_need_modifiers() {
+        let d = Config::default();
+        let mut c = d.clone();
+        c.sanitize();
+        assert!(c == d, "none of them is dropped as a duplicate");
+        for keys in [&d.hotkey, &d.pause_hotkey, &d.debug_open_hotkey, &d.debug_toggle_hotkey] {
+            let h = crate::hotkey::parse(keys).unwrap();
+            assert!(h.modifiers.count_ones() >= 2, "{keys} is too easy to press by accident");
+            assert_eq!(&crate::hotkey::format(h), keys);
+        }
+    }
+
+    #[test]
     fn debug_hotkeys_are_optional_and_every_hotkey_does_one_thing() {
-        let old: Config = toml::from_str("hotkey = \"Alt+F9\"\n").unwrap();
-        assert!(old.debug_open_hotkey.is_empty() && old.debug_toggle_hotkey.is_empty());
+        let cleared = Config::parse_lenient("debug_open_hotkey = \"\"\ndebug_toggle_hotkey = \"\"\n").0;
+        assert!(cleared.debug_open_hotkey.is_empty() && cleared.debug_toggle_hotkey.is_empty());
         let mut c = Config {
             pause_hotkey: "Alt+F8".into(),
             debug_open_hotkey: "alt+f8".into(),

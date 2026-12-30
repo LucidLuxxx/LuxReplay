@@ -14,7 +14,8 @@
 - **Automatic memory limit:** LuxReplay works out how much memory your replay needs and adjusts it when you change the length or quality. You can still set it yourself.
 - **Tips:** when you change a setting, a small pop-up explains it, says what else it affects and offers suggestions you can apply with one click. Switch them off on the General page.
 - **Debug terminal:** a live look under the hood, opened from Settings > General or the tray menu. It shows frame rate, encoder, CPU, GPU and memory use, checks that every setting you apply really works, and compares the figures before and after. When you stop it, it can save a report that an AI such as ChatGPT or Claude can explain. LuxReplay measures nothing for it while it is closed.
-- **Debugging hotkeys** (Settings > Hotkeys, off until you set them): open the debug terminal minimized, and start or stop its logging, without leaving your game. The results wait in the terminal until you look at them.
+- **Debugging hotkeys** (Settings > Hotkeys): open the debug terminal minimized (Ctrl+Shift+F7), and start or stop its logging (Ctrl+Shift+F8), without leaving your game. The results wait in the terminal until you look at them.
+- The pause/resume hotkey is now Ctrl+Shift+F9 by default. A hotkey you set or cleared yourself stays that way.
 - **Separate microphone track:** choose under Settings > Audio whether your voice is mixed into the desktop sound (as before) or saved as an audio track of its own for editing.
 - **Seven audio encoders** and audio bitrates from 64 to 320 Kbps.
 - **Settings only shows what works on your PC:** encoders are tried out first, and frame rates and resolutions follow your monitor. If an encoder stops working, LuxReplay switches to one that does and tells you.

@@ -406,7 +406,8 @@ mod tests {
         assert_eq!((verdict("fps", &cfg, &st), recording(&cfg, &st).0), (Problem, Problem));
         st.refused_hotkeys = &["hotkey", "debug_toggle_hotkey"];
         assert_eq!(verdict("hotkey", &cfg, &st), Problem);
-        assert_eq!(verdict("debug_toggle_hotkey", &cfg, &st), Good, "none was set, so none was refused");
+        let none = Config { debug_toggle_hotkey: String::new(), ..cfg.clone() };
+        assert_eq!(verdict("debug_toggle_hotkey", &none, &st), Good, "none was set, so none was refused");
         let toggle = Config { debug_toggle_hotkey: "Alt+F7".into(), ..cfg.clone() };
         assert_eq!(verdict("debug_toggle_hotkey", &toggle, &st), Problem);
         let high = Config { cpu_priority: CpuPriority::High, ..cfg.clone() };
