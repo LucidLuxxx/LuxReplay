@@ -7,7 +7,9 @@
 - **More video encoders:** NVIDIA NVENC, AMD AMF and Intel Quick Sync, plus x264, SVT-AV1 and AOM AV1 on the processor.
 - **Full encoder settings** like in OBS, replacing the Low to Ultra quality presets: rate control, keyframe interval, preset, tuning, multipass, profile, look-ahead, adaptive quantization, B-frames and custom options.
 - **Choosing an encoder fills in its recommended settings**, for example the High profile for H.264 and Main for HEVC.
-- **Defaults chosen for quality and compatibility:** NVIDIA cards aim for a constant quality with a 60 Mbps ceiling, so busy scenes no longer fill the memory, and sound is AAC, which plays everywhere.
+- **Defaults chosen for quality and compatibility:** NVIDIA cards aim for a constant quality with a ceiling that suits your monitor (40 Mbps at 1080p, 70 at 1440p, 150 at 4K), so busy scenes no longer fill the memory, and sound is AAC, which plays everywhere.
+- **New installations** save to `LuxReplay-Clips` in your Videos folder (also when OneDrive or you moved it), show the mouse cursor, and leave the microphone off until you switch it on. Existing settings are not changed.
+- Monitors wider than 4096 pixels get the HEVC encoder by default, because graphics cards can't encode H.264 that wide.
 - The **Defaults** button resets only the page you are on.
 - **Automatic memory limit:** LuxReplay works out how much memory your replay needs and adjusts it when you change the length or quality. You can still set it yourself.
 - **Tips:** when you change a setting, a small pop-up explains it, says what else it affects and offers suggestions you can apply with one click. Switch them off on the General page.

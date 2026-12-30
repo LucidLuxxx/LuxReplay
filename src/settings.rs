@@ -99,7 +99,8 @@ impl Page {
 
 /// Put the settings shown on one page back to their defaults and leave all others alone.
 /// ("Start with Windows" isn't part of the config; see `Settings::defaults`.)
-fn reset_page(cfg: &mut Config, page: Page, best_encoder: VideoEncoderKind) {
+/// `encoder` is what this PC should record with.
+fn reset_page(cfg: &mut Config, page: Page, encoder: EncoderSettings) {
     let d = Config::default();
     match page {
         Page::Replay => {
@@ -116,7 +117,7 @@ fn reset_page(cfg: &mut Config, page: Page, best_encoder: VideoEncoderKind) {
             cfg.record_format = d.record_format;
             cfg.save_dir = d.save_dir;
             cfg.file_prefix = d.file_prefix;
-            cfg.set_encoder_settings(EncoderSettings::defaults(best_encoder));
+            cfg.set_encoder_settings(encoder);
         }
         Page::Audio => {
             cfg.capture_audio = d.capture_audio;
@@ -269,7 +270,8 @@ impl Settings {
     }
 
     fn defaults(&mut self) {
-        let best = self.best_encoder();
+        let size = system::clip_size(self.monitor(), &self.cfg);
+        let best = EncoderSettings::defaults_for(self.best_encoder(), size, self.cfg.fps);
         reset_page(&mut self.cfg, self.page, best);
         if self.page == Page::General {
             self.autostart = false;
@@ -292,7 +294,7 @@ impl Settings {
             return self.cfg.video_encoder;
         }
         let vendor = self.monitor().map_or(0, |m| m.gpu_vendor);
-        system::best_encoder(vendor, |k| self.encoders.iter().any(|c| c.kind == k))
+        system::best_encoder(vendor, system::clip_size(self.monitor(), &self.cfg), |k| self.encoders.iter().any(|c| c.kind == k))
     }
 
     fn native_size(&self) -> (u32, u32) {
@@ -300,8 +302,7 @@ impl Settings {
     }
 
     fn memory_plan(&self) -> MemoryPlan {
-        let (w, h) = self.native_size();
-        self.cfg.memory_plan(self.cfg.output_size(w, h), system::ram_mb())
+        self.cfg.memory_plan(system::clip_size(self.monitor(), &self.cfg), system::ram_mb())
     }
 
     /// The pop-up that explains the last change. It sits below the page instead of on top of it, so it
@@ -1015,8 +1016,8 @@ mod tests {
             save_dir: "X:\\clips".into(),
             monitor: 2,
             capture_audio: false,
-            capture_mic: false,
-            capture_cursor: true,
+            capture_mic: true,
+            capture_cursor: false,
             notify_sound: false,
             hdr_to_sdr: false,
             mic_boost_percent: 200,
@@ -1039,7 +1040,7 @@ mod tests {
         let mut touched = Vec::new();
         for page in Page::ALL {
             let mut c = start.clone();
-            reset_page(&mut c, page, VideoEncoderKind::NvencH264);
+            reset_page(&mut c, page, EncoderSettings::defaults(VideoEncoderKind::NvencH264));
             let (old, new, default) = (table(&start), table(&c), table(&Config::default()));
             for (key, value) in new {
                 if value != old[&key] {

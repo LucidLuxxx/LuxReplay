@@ -593,15 +593,25 @@ impl EncoderSettings {
         }
     }
 
+    /// `defaults` with bitrates that suit the size of the clips.
+    pub fn defaults_for(encoder: Enc, (w, h): (u32, u32), fps: u32) -> EncoderSettings {
+        EncoderSettings {
+            bitrate_kbps: suggested_bitrate_kbps(encoder.codec(), w, h, fps),
+            max_bitrate_kbps: suggested_max_bitrate_kbps(encoder.codec(), w, h, fps),
+            ..EncoderSettings::defaults(encoder)
+        }
+    }
+
     /// Change the encoder and load the settings recommended for it, like OBS does. Values of the old
     /// encoder would often still be valid but no longer the best choice (HEVC's "Main" profile in
-    /// H.264, say). Only the bitrate and the keyframe interval carry over.
+    /// H.264, say). Only the bitrates and the keyframe interval carry over.
     pub fn switch_encoder(&mut self, encoder: Enc) {
         if encoder == self.encoder {
             return;
         }
         *self = EncoderSettings {
             bitrate_kbps: self.bitrate_kbps,
+            max_bitrate_kbps: self.max_bitrate_kbps,
             keyint_sec: self.keyint_sec,
             ..EncoderSettings::defaults(encoder)
         };

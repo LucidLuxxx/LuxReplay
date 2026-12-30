@@ -253,8 +253,8 @@ impl Default for Config {
             save_dir: default_save_dir(),
             monitor: 0,
             capture_audio: true,
-            capture_mic: true,
-            capture_cursor: false,
+            capture_mic: false, // nobody should find their voice in a clip by surprise
+            capture_cursor: true, // games that aim with the mouse hide it themselves
             notify_sound: true,
             hdr_to_sdr: true,
             hdr_paper_white_nits: 0,
@@ -279,10 +279,32 @@ pub fn resolve_monitor(index: u32, count: usize, primary: usize) -> usize {
 }
 
 fn default_save_dir() -> String {
-    match std::env::var("USERPROFILE") {
-        Ok(p) => format!("{}\\Videos\\LuxReplay", p),
-        Err(_) => "LuxReplay".to_string(),
+    const FOLDER: &str = "LuxReplay-Clips";
+    if let Some(videos) = videos_folder() {
+        return format!("{}\\{FOLDER}", videos.trim_end_matches('\\'));
     }
+    match std::env::var("USERPROFILE") {
+        Ok(p) => format!("{p}\\Videos\\{FOLDER}"),
+        Err(_) => FOLDER.to_string(),
+    }
+}
+
+/// The user's Videos folder, wherever it is: OneDrive or the user may have moved it.
+#[cfg(windows)]
+fn videos_folder() -> Option<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None).ok()?;
+        let path = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        path.filter(|p| !p.is_empty())
+    }
+}
+
+#[cfg(not(windows))]
+fn videos_folder() -> Option<String> {
+    None
 }
 
 pub fn config_dir() -> PathBuf {
@@ -575,6 +597,14 @@ mod tests {
         let mut wild = Config { mic_boost_percent: 9999, ..Config::default() };
         wild.sanitize();
         assert_eq!(wild.mic_boost_percent, MAX_MIC_BOOST);
+    }
+
+    #[test]
+    fn clips_go_to_the_users_own_videos_folder() {
+        let dir = Config::default().save_dir;
+        assert!(dir.ends_with("\\LuxReplay-Clips"), "{dir}");
+        assert!(std::path::Path::new(&dir).is_absolute() && std::path::Path::new(&dir).parent().unwrap().is_dir(), "{dir}");
+        assert!(!Config::default().capture_mic); // recording a voice is the user's decision
     }
 
     #[test]

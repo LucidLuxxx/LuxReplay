@@ -15,7 +15,7 @@ hotkey it saves that footage to a video file. Nothing is written to disk until y
   installer or a portable download.
 - **HDR friendly.** If your monitor is in HDR mode, clips are converted to SDR on the GPU so they don't
   look washed out (same idea as OBS's "Force SDR").
-- **One audio track.** Game/desktop sound and your microphone are mixed into a single track, with a
+- **One audio track.** Game/desktop sound and, if you want, your microphone are mixed into a single track, with a
   separate level slider for the mic so you can fix quiet clips without changing your Windows mic volume.
 
 ![Settings window](docs/settings.png)
@@ -36,7 +36,8 @@ Then:
 2. Find its icon in the system tray (click the `^` next to
    the clock) and right-click it for the menu. Double-click the icon to open Settings.
 3. Press **Ctrl+Shift+F10** (the default hotkey) to save the last minute (the default length).
-   Clips go to `Videos\LuxReplay`.
+   Clips go to the `LuxReplay-Clips` folder in your Videos folder.
+4. To have your voice in clips, tick the microphone under Settings > Audio. It is off by default.
 
 **Windows SmartScreen:** the installer and the exe aren't code-signed, so Windows may show "Windows protected your PC".
 Click **More info** then **Run anyway**. Some antivirus programs may also be suspicious of any program
@@ -71,10 +72,10 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 | Monitor | One numbered button per connected monitor, in the same order as Windows' Display settings. Hover a number to see that monitor's name. |
 | Save hotkey | Click the box, then press the key combination you want. |
 | Pause hotkey | Optional. Pauses and resumes recording from the keyboard, even in a game (you hear a beep). Empty by default; click to set one, **Clear** to remove it. |
-| Save folder | Where clips are written. Type a path or press **Browse...** to pick a folder. |
-| Audio | Record game/desktop sound, and optionally mix in your default microphone. |
+| Save folder | Where clips are written, `LuxReplay-Clips` in your Videos folder by default. Type a path or press **Browse...** to pick a folder. |
+| Audio | Record game/desktop sound, and optionally mix in your default microphone (off by default). |
 | Mic level | Boosts or lowers the microphone **in clips only** (0 to 400 %, default 100 %). Discord and Windows are not affected. If clips sound too quiet, try 130-200 %. Loud peaks are softened instead of crackling. |
-| Cursor | Show the mouse cursor in clips. |
+| Cursor | Show the mouse cursor in clips (on by default; games that hide it stay without one). |
 | HDR | Convert HDR to SDR so clips look right (on by default; only does anything while the monitor is in HDR mode). |
 | Startup | Start LuxReplay when you sign in or unlock your PC (creates a Task Scheduler task; unticking removes it). |
 | CPU priority | Normal by default. Choose Idle or Below normal to favor other apps, or Above normal or High to favor the recorder under CPU-heavy load. Applied within a couple of seconds. |
