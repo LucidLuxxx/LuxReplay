@@ -94,6 +94,10 @@ and what it costs your PC:
 
 - **Live figures**, once a second: frames encoded, repeated and lost, time per frame, bitrate, GPU encoder use, CPU, RAM and
   video memory, replay buffer, and sound and microphone levels.
+- **Bars and graphs** of the same figures. In each bar, green is LuxReplay, orange is all other programs, and grey is free.
+  The graphs show the last minute of frame rate and bitrate; seconds with lost frames are red. They keep running while you
+  log, because the terminal draws them itself and that takes next to no time. In a small window you get plain figures
+  instead: make it larger to see the charts.
 - **Every change you apply** in Settings: what changed, whether it is really in force (as reported by the encoder and
   Windows), and after about 15 seconds how the figures moved compared with before.
 - **Problems** such as lost frames, a full memory limit or a microphone that isn't delivering, and all log messages.

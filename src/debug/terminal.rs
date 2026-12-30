@@ -6,13 +6,15 @@
 //! logging while the window stays minimized behind a game: the recorder owns the hotkey and passes it
 //! on (`link::toggle_logging`), or opens a minimized terminal that logs from the start.
 
+use super::charts::{bar, graph, legend, Moment, HISTORY};
 use super::checks::level;
 use super::link::{on_toggle, read_msg, Fact, Listener, Msg, Rates, Snapshot, Verdict};
-use super::meter::{pc_facts, Meter};
+use super::meter::{pc_facts, Meter, Reading};
 use super::report::{impact, without_user, Alert, Sample, Segment, Session, Transcript, Watch, M};
 use crate::app;
 use crate::config::{config_dir, known_folder, Config};
 use crate::util::{fmt_mmss, local_now, unique_path};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
 use std::os::windows::io::AsRawHandle;
@@ -44,6 +46,12 @@ const UPLOAD_HINT: &str = "Upload the file to an AI of your choice, such as Chat
     \"smoother games\", \"better quality\" or \"smaller files\".";
 const PRIVACY_HINT: &str = "The file holds your settings, hardware and measurements. No video, no sound, and your user folder's name is \
     removed. It is only on your PC until you upload it.";
+
+/// Columns for the names in the panel, and for the figures behind a chart.
+const NAME: usize = 13;
+const FIGURES: usize = 38;
+/// Rows that stay free for messages; if there are fewer, the panel does without charts.
+const ROOM_ABOVE: usize = 8;
 
 const DIM: &str = "\x1b[90m";
 const BOLD: &str = "\x1b[1m";
@@ -204,7 +212,10 @@ struct Terminal {
     meter: Option<Meter>,
     last: Option<Snapshot>,
     rates: Option<Rates>,
+    pc: Reading,
     sample: Sample,
+    /// The last seconds, for the graphs.
+    history: VecDeque<Moment>,
     watch: Watch,
     seconds: u32,
     /// There is something in this session worth a report.
@@ -273,7 +284,9 @@ pub fn run(log_now: bool) {
         meter: None,
         last: None,
         rates: None,
+        pc: Reading::default(),
         sample: Sample::default(),
+        history: VecDeque::new(),
         watch: Watch::default(),
         seconds: 0,
         connected: false,
@@ -542,6 +555,7 @@ impl Terminal {
             Msg::Hello { version, pid } => {
                 self.meter = Some(Meter::new(pid));
                 self.facts.clear();
+                self.history.clear();
                 self.connected = true;
                 self.say(GREEN, &format!("Connected to LuxReplay {version} (process {pid})"));
                 self.session.version = version;
@@ -593,6 +607,15 @@ impl Terminal {
         let pc = self.meter.as_mut().map(|m| m.read()).unwrap_or_default();
         self.rates = self.last.as_ref().and_then(|old| Rates::between(old, &now));
         self.sample = Sample::new(&now, self.rates.as_ref(), &pc);
+        self.pc = pc;
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(Moment {
+            fps: self.sample.get(M::Fps),
+            mbps: self.sample.get(M::Mbps),
+            lost: self.sample.get(M::Lost).is_some_and(|v| v >= 1.0),
+        });
         if now.paused != self.last.as_ref().is_some_and(|l| l.paused) {
             self.say(YELLOW, if now.paused { "Recording is paused" } else { "Recording resumed" });
         }
@@ -630,12 +653,19 @@ impl Terminal {
     }
 
     fn draw(&mut self) {
-        let panel = self.panel();
+        // Also while logging: this costs next to nothing, and not in the recorder but in this process.
+        let (cols, rows) = self.screen.size();
+        let mut panel = self.panel(cols, true);
+        if rows < panel.len() + ROOM_ABOVE {
+            panel = self.panel(cols, false);
+        }
         self.screen.update(&std::mem::take(&mut self.lines), &panel);
     }
 
-    fn panel(&self) -> Vec<String> {
-        let rule = format!("{DIM}{}{RESET}", "-".repeat(self.screen.size().0 - 1));
+    /// The charts are left out if the window is too narrow for them.
+    fn panel(&self, cols: usize, charts: bool) -> Vec<String> {
+        let charts = Some(cols.saturating_sub(1 + NAME + FIGURES).min(HISTORY)).filter(|w| charts && *w >= 16);
+        let rule = format!("{DIM}{}{RESET}", "-".repeat(cols - 1));
         let keys = if self.logging {
             format!("{RED}{BOLD}LOGGING{RESET} {}   {BOLD}[Q]{RESET}{} stop, then choose whether to save", fmt_mmss(self.seconds), self.or_hotkey())
         } else {
@@ -645,7 +675,7 @@ impl Terminal {
             return vec![rule, "Waiting for LuxReplay...".into(), keys];
         };
         let s = &self.sample;
-        let row = |name: &str, text: String| format!("{BOLD}{name:<11}{RESET}{text}");
+        let row = |name: &str, text: String| format!("{BOLD}{name:<NAME$}{RESET}{text}");
         let mut out = vec![rule];
         match &now.rec {
             None if now.paused => out.push(row("Recording", format!("{YELLOW}paused{RESET}"))),
@@ -657,7 +687,7 @@ impl Terminal {
                     "{color}{}{RESET} of {} | screen delivers {} | repeated {} | lost {}",
                     s.show(M::Fps), rec.fps, s.show(M::Delivered), s.show(M::Repeated), s.show(M::Lost)
                 )));
-                let gpu = if rec.hardware { format!(" | GPU encoder {} (all programs {})", s.show(M::AppEncoder), s.show(M::PcEncoder)) } else { " | runs on the CPU".into() };
+                let gpu = if rec.hardware && charts.is_some() { String::new() } else if rec.hardware { format!(" | GPU encoder {} (all programs {})", s.show(M::AppEncoder), s.show(M::PcEncoder)) } else { " | runs on the CPU".into() };
                 out.push(row("Encoder", format!("{} per frame, slowest {} | {}{gpu}", s.show(M::EncodeMs), s.show(M::EncodeMaxMs), s.show(M::Mbps))));
                 let used = (rec.video_bytes + rec.audio_bytes) / 1_048_576;
                 let sound = match (rec.audio, rec.audio_ok) {
@@ -670,19 +700,81 @@ impl Terminal {
                     (true, false) => format!("{RED}not working{RESET}"),
                     _ => "off".into(),
                 };
-                out.push(row("Replay", format!(
-                    "{} of {} | {used} MB (video limit {} MB) | sound {sound} | mic {mic}",
-                    fmt_mmss(rec.buffered_secs as u32), fmt_mmss(rec.replay_secs), rec.video_limit / 1_048_576
-                )));
+                out.push(if charts.is_some() {
+                    row("Sound", format!("desktop {sound} | mic {mic}"))
+                } else {
+                    row("Replay", format!(
+                        "{} of {} | {used} MB (video limit {} MB) | sound {sound} | mic {mic}",
+                        fmt_mmss(rec.buffered_secs as u32), fmt_mmss(rec.replay_secs), rec.video_limit / 1_048_576
+                    ))
+                });
             }
         }
-        out.push(row("LuxReplay", format!(
-            "CPU {} | RAM {} | GPU 3D {} | video memory {}",
-            s.show(M::AppCpu), s.show(M::AppRam), s.show(M::App3d), s.show(M::AppVram)
-        )));
-        out.push(row("This PC", format!("CPU {} | RAM {} | GPU 3D {}", s.show(M::PcCpu), s.show(M::PcRam), s.show(M::Pc3d))));
+        if let Some(width) = charts {
+            out.extend(self.charts(width, now));
+        } else {
+            out.push(row("LuxReplay", format!(
+                "CPU {} | RAM {} | GPU 3D {} | video memory {}",
+                s.show(M::AppCpu), s.show(M::AppRam), s.show(M::App3d), s.show(M::AppVram)
+            )));
+            out.push(row("This PC", format!(
+                "CPU {} | RAM {} | GPU 3D {} | video memory {}",
+                s.show(M::PcCpu), s.show(M::PcRam), s.show(M::Pc3d), s.show(M::PcVram)
+            )));
+        }
         let lost = if now.lost > 0 { format!("   {DIM}({} messages left out){RESET}", now.lost) } else { String::new() };
         out.push(keys + &lost);
+        out
+    }
+
+    fn charts(&self, width: usize, now: &Snapshot) -> Vec<String> {
+        let (s, pc) = (&self.sample, &self.pc);
+        let row = |name: &str, chart: String, text: String| format!("{BOLD}{name:<NAME$}{RESET}{chart} {text}");
+        let mut out = vec![format!("{:<NAME$}{}", "", legend())];
+        // What Windows doesn't say has no bar.
+        let mut percent = |name: &str, app: M, all: M| {
+            if let (Some(a), Some(b)) = (s.get(app), s.get(all)) {
+                out.push(row(name, bar(width, a / 100.0, b / 100.0), format!("{}, LuxReplay {}", s.show(all), s.show(app))));
+            }
+        };
+        percent("CPU", M::AppCpu, M::PcCpu);
+        percent("GPU 3D", M::App3d, M::Pc3d);
+        percent("GPU encoder", M::AppEncoder, M::PcEncoder);
+        let mut memory = |name: &str, app: f64, used: f64, total: f64| {
+            let text = format!("{:.1} of {:.1} GB, LuxReplay {app:.0} MB", used / 1024.0, total / 1024.0);
+            out.push(row(name, bar(width, app / total, used / total), text));
+        };
+        if let (Some(app), Some(used), Some(total)) = (pc.app_ram_mb, pc.pc_ram, pc.ram_total_mb) {
+            memory("RAM", app, used / 100.0 * total, total);
+        }
+        if let Some(v) = pc.vram {
+            memory("Video memory", v.app_mb, v.used_mb, v.total_mb);
+        }
+        let Some(rec) = &now.rec else { return out };
+
+        let mut own = |name: &str, value: f64, most: f64, text: String| {
+            let part = if most > 0.0 { value / most } else { 0.0 };
+            out.push(row(name, bar(width, part, part), text));
+        };
+        let (have, want) = (rec.buffered_secs.min(rec.replay_secs as f64), rec.replay_secs as f64);
+        own("Replay ready", have, want, format!("{} of {}", fmt_mmss(rec.buffered_secs as u32), fmt_mmss(rec.replay_secs)));
+        let (video, limit) = (rec.video_bytes as f64 / 1_048_576.0, rec.video_limit as f64 / 1_048_576.0);
+        own("Memory limit", video, limit, format!("{video:.0} of {limit:.0} MB of video"));
+        if let Some(ms) = s.get(M::EncodeMs) {
+            let most = 1000.0 / rec.fps.max(1) as f64;
+            own("Frame time", ms, most, format!("{ms:.2} of {most:.1} ms per frame"));
+        }
+
+        let mut history = |name: &str, top: f64, value: fn(&Moment) -> Option<f64>, text: String, scale: String| {
+            let [upper, middle, lower] = graph(width, &self.history, top, value);
+            out.push(row(name, upper, text));
+            out.push(row("", middle, format!("{DIM}{scale}{RESET}")));
+            out.push(row("", lower, String::new()));
+        };
+        let lost = if s.get(M::Lost).is_some_and(|v| v >= 1.0) { format!(", {RED}lost {}{RESET}", s.show(M::Lost)) } else { String::new() };
+        history("Frame rate", rec.fps as f64, |m| m.fps, s.show(M::Fps) + &lost, format!("last {width} s, red = frames lost"));
+        let top = self.history.iter().rev().take(width).filter_map(|m| m.mbps).fold(0.0, f64::max);
+        history("Bitrate", top, |m| m.mbps, s.show(M::Mbps), format!("last {width} s, highest {top:.1} Mbps"));
         out
     }
 

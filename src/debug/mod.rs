@@ -7,6 +7,7 @@
 //! business. What Windows can tell about the recorder from outside (CPU, GPU and memory use) is
 //! measured by the terminal itself.
 
+mod charts;
 pub mod checks;
 pub mod link;
 mod meter;

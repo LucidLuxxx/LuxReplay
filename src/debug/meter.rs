@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
+};
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
@@ -24,8 +26,18 @@ pub struct Reading {
     pub app_video: Option<f64>,
     pub pc_cpu: Option<f64>,
     pub pc_ram: Option<f64>,
+    pub ram_total_mb: Option<f64>,
+    pub vram: Option<Vram>,
     pub pc_encoder: Option<f64>,
     pub pc_3d: Option<f64>,
+}
+
+/// The dedicated memory of the graphics card LuxReplay uses, or of the biggest one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vram {
+    pub app_mb: f64,
+    pub used_mb: f64,
+    pub total_mb: f64,
 }
 
 pub struct Meter {
@@ -34,6 +46,8 @@ pub struct Meter {
     query: PDH_HQUERY,
     engines: Option<PDH_HCOUNTER>,
     memory: Option<PDH_HCOUNTER>,
+    card_memory: Option<PDH_HCOUNTER>,
+    cards: Vec<Card>,
     times: Option<Times>,
     at: Instant,
     last: Reading,
@@ -45,6 +59,45 @@ struct Times {
     idle: u64,
     /// All processors together, idle time included.
     total: u64,
+}
+
+struct Card {
+    /// "luid_0x00000000_0x0000c5d4_", as in the names of the counters
+    id: String,
+    total_mb: f64,
+}
+
+/// The graphics cards, without Windows' software renderer.
+fn adapters() -> Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> {
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return Vec::new() };
+        (0..)
+            .map_while(|i| factory.EnumAdapters1(i).ok())
+            .filter_map(|a| a.GetDesc1().ok().map(|d| (a, d)))
+            .filter(|(_, d)| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+            .collect()
+    }
+}
+
+fn cards() -> Vec<Card> {
+    let card = |d: &DXGI_ADAPTER_DESC1| Card {
+        id: format!("luid_0x{:08x}_0x{:08x}_", d.AdapterLuid.HighPart, d.AdapterLuid.LowPart),
+        total_mb: d.DedicatedVideoMemory as f64 / 1_048_576.0,
+    };
+    adapters().iter().map(|(_, d)| card(d)).filter(|c| c.total_mb > 0.0).collect()
+}
+
+/// `used`: all programs per card. `processes`: per program and card. Both in bytes.
+fn vram(cards: &[Card], used: &[(String, f64)], processes: &[(String, f64)], pid: u32) -> Option<Vram> {
+    let sum = |values: &[(String, f64)], card: &Card, pid: Option<u32>| {
+        let of_card = values.iter().filter(|(n, _)| n.to_ascii_lowercase().contains(&card.id) && (pid.is_none() || pid_of(n) == pid));
+        of_card.map(|x| x.1).sum::<f64>() / 1_048_576.0
+    };
+    if used.is_empty() {
+        return None;
+    }
+    let all = cards.iter().map(|c| Vram { app_mb: sum(processes, c, Some(pid)), used_mb: sum(used, c, None), total_mb: c.total_mb });
+    all.max_by(|a, b| a.app_mb.total_cmp(&b.app_mb).then(a.total_mb.total_cmp(&b.total_mb)))
 }
 
 fn ticks(t: FILETIME) -> u64 {
@@ -65,6 +118,8 @@ impl Meter {
                 process: OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok(),
                 engines: add(w!("\\GPU Engine(*)\\Utilization Percentage")),
                 memory: add(w!("\\GPU Process Memory(*)\\Dedicated Usage")),
+                card_memory: add(w!("\\GPU Adapter Memory(*)\\Dedicated Usage")),
+                cards: cards(),
                 query,
                 times: None,
                 at: Instant::now(),
@@ -110,6 +165,7 @@ impl Meter {
             let mut all = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
             if GlobalMemoryStatusEx(&mut all).is_ok() {
                 r.pc_ram = Some(all.dwMemoryLoad as f64);
+                r.ram_total_mb = Some(all.ullTotalPhys as f64 / 1_048_576.0);
             }
             if PdhCollectQueryData(self.query) == 0 {
                 let engines = self.engines.map(|c| values(c)).unwrap_or_default();
@@ -126,6 +182,8 @@ impl Meter {
                 if !mine.is_empty() {
                     r.app_vram_mb = Some(mine.iter().sum::<f64>() / 1_048_576.0);
                 }
+                let used = self.card_memory.map(|c| values(c)).unwrap_or_default();
+                r.vram = vram(&self.cards, &used, &memory, self.pid);
             }
         }
         self.last = r;
@@ -215,21 +273,13 @@ pub fn pc_facts() -> Vec<Fact> {
     let build = registry(version, w!("CurrentBuildNumber")).unwrap_or_default();
     let name = if build.parse::<u32>().is_ok_and(|b| b >= 22000) { "Windows 11" } else { "Windows 10" };
     add("System", format!("{name} {} (build {build})", registry(version, w!("DisplayVersion")).unwrap_or_default()));
-    unsafe {
-        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
-            for a in (0..).map_while(|i| factory.EnumAdapters1(i).ok()) {
-                let Ok(d) = a.GetDesc1() else { continue };
-                if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                    continue;
-                }
-                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
-                let driver = a.CheckInterfaceSupport(&IDXGIDevice::IID).map_or("unknown".to_string(), |v| {
-                    format!("{}.{}.{}.{}", v >> 48 & 0xFFFF, v >> 32 & 0xFFFF, v >> 16 & 0xFFFF, v & 0xFFFF)
-                });
-                let name = String::from_utf16_lossy(&d.Description[..end]);
-                add("Graphics card", format!("{name}, {} MB, driver {driver}", d.DedicatedVideoMemory / 1_048_576));
-            }
-        }
+    for (a, d) in adapters() {
+        let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+        let driver = unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.map_or("unknown".to_string(), |v| {
+            format!("{}.{}.{}.{}", v >> 48 & 0xFFFF, v >> 32 & 0xFFFF, v >> 16 & 0xFFFF, v & 0xFFFF)
+        });
+        let name = String::from_utf16_lossy(&d.Description[..end]);
+        add("Graphics card", format!("{name}, {} MB, driver {driver}", d.DedicatedVideoMemory / 1_048_576));
     }
     for m in crate::capture::monitor_entries() {
         let primary = if m.primary { ", primary" } else { "" };
@@ -260,6 +310,20 @@ mod tests {
         assert_eq!(engine_use(&all, None, Kind::Encoder), 8.0);
         assert_eq!(engine_use(&all, Some(2), Kind::Encoder), 3.0);
         assert_eq!(engine_use(&all, Some(12), Kind::Encoder), 0.0);
+    }
+
+    #[test]
+    fn video_memory_is_that_of_the_card_in_use() {
+        const MB: f64 = 1_048_576.0;
+        let card = |luid: &str, total_mb| Card { id: format!("luid_0x00000000_{luid}_"), total_mb };
+        let cards = [card("0x0000c5d4", 8000.0), card("0x0000aaaa", 12000.0)];
+        let used = [("luid_0x00000000_0x0000C5D4_phys_0".to_string(), 3000.0 * MB), ("luid_0x00000000_0x0000AAAA_phys_0".to_string(), 500.0 * MB)];
+        let mine = [("pid_7_luid_0x00000000_0x0000C5D4_phys_0".to_string(), 200.0 * MB), ("pid_8_luid_0x00000000_0x0000AAAA_phys_0".to_string(), 400.0 * MB)];
+        let v = |pid| vram(&cards, &used, &mine, pid);
+        assert_eq!(v(7), Some(Vram { app_mb: 200.0, used_mb: 3000.0, total_mb: 8000.0 }));
+        assert_eq!(v(9), Some(Vram { app_mb: 0.0, used_mb: 500.0, total_mb: 12000.0 }), "the biggest one");
+        assert_eq!(vram(&cards, &[], &mine, 7), None);
+        assert_eq!(vram(&[], &used, &mine, 7), None);
     }
 
     #[test]

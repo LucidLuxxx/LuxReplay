@@ -30,6 +30,7 @@ metrics! {
     AppVideo, "LuxReplay GPU video processing", "%", 1, "scaling and colour conversion";
     PcCpu, "PC CPU", "%", 0, "all programs";
     PcRam, "PC RAM", "%", 0, "all programs";
+    PcVram, "PC video memory", "MB", 0, "all programs, on the graphics card LuxReplay uses; when it is full, games stutter";
     PcEncoder, "PC GPU encoder", "%", 1, "all programs";
     Pc3d, "PC GPU 3D", "%", 0, "all programs; near 100 means the game is limited by the graphics card";
     BufferMb, "Replay buffer", "MB", 0, "video and sound in RAM";
@@ -68,6 +69,7 @@ impl Sample {
         set(M::AppVideo, pc.app_video);
         set(M::PcCpu, pc.pc_cpu);
         set(M::PcRam, pc.pc_ram);
+        set(M::PcVram, pc.vram.map(|v| v.used_mb));
         set(M::PcEncoder, pc.pc_encoder);
         set(M::Pc3d, pc.pc_3d);
         s
