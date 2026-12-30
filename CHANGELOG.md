@@ -11,6 +11,7 @@
 - **New installations** save to `LuxReplay-Clips` in your Videos folder (also when OneDrive or you moved it), show the mouse cursor, and leave the microphone off until you switch it on. Existing settings are not changed.
 - Monitors wider than 4096 pixels get the HEVC encoder by default, because graphics cards can't encode H.264 that wide.
 - The **Defaults** button resets only the page you are on.
+- **Reset to default** in the tray menu puts all settings back to their defaults at once, after asking. Your clips are not touched.
 - **Automatic memory limit:** LuxReplay works out how much memory your replay needs and adjusts it when you change the length or quality. You can still set it yourself.
 - **Tips:** when you change a setting, a small pop-up explains it, says what else it affects and offers suggestions you can apply with one click. Switch them off on the General page.
 - **Debug terminal:** a live look under the hood, opened from Settings > General or the tray menu. It shows frame rate, encoder, CPU, GPU and memory use, checks that every setting you apply really works, and compares the figures before and after. When you stop it, it can save a report that an AI such as ChatGPT or Claude can explain. LuxReplay measures nothing for it while it is closed.

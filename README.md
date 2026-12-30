@@ -114,8 +114,11 @@ LuxReplay only measures and reports while logging is on. The rest of the time, n
 
 ### Tray menu
 
-Save now, Settings, Open clips folder, Debug terminal, Pause recording, Exit. A paused recorder stays paused after you
+Save now, Settings, Open clips folder, Debug terminal, Pause recording, Reset to default, Exit. A paused recorder stays paused after you
 exit and restart LuxReplay (or restart the PC) until you un-pause it from the same menu.
+
+**Reset to default...** asks first, then deletes `config.toml` and creates a new one, so every setting on every page is back to
+its default (including hotkeys, save folder and starting with Windows). Your clips are not touched.
 
 ### Advanced options (`config.toml`)
 

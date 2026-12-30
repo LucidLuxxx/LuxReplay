@@ -7,6 +7,7 @@ use crate::hotkey;
 use crate::pipeline::Pipeline;
 use crate::util;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 use windows::core::{w, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
@@ -48,6 +49,7 @@ const IDM_FOLDER: usize = 1003;
 const IDM_PAUSE: usize = 1004;
 const IDM_EXIT: usize = 1005;
 const IDM_DEBUG: usize = 1006;
+const IDM_RESET: usize = 1007;
 
 struct State {
     cfg: Config,
@@ -570,6 +572,74 @@ fn follow_system_theme() {
     }
 }
 
+/// A new config.toml with the defaults, and the encoder settings that suit this PC.
+fn create_config() -> (Config, std::io::Result<()>) {
+    let mut cfg = Config::load();
+    cfg.set_encoder_settings(crate::system::default_encoder_settings(&cfg));
+    let saved = cfg.save();
+    (cfg, saved)
+}
+
+/// "Reset to default" in the tray menu: asks first, then starts over with a new config.toml.
+/// Must be called without borrowing STATE, because messages are handled while the question is open.
+fn reset_to_default(hwnd: HWND) {
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    if ASKING.swap(true, Ordering::Relaxed) {
+        return; // the question is already on the screen
+    }
+    let answer = unsafe {
+        MessageBoxW(
+            None,
+            w!("Reset all LuxReplay settings to their defaults?\n\n\
+                This deletes your settings file and creates a new one. It resets everything, including your hotkeys, \
+                save folder and \"Start with Windows\". This can't be undone.\n\n\
+                Your saved clips are not touched. The current replay buffer may be lost."),
+            w!("LuxReplay - Reset to default"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+        )
+    };
+    ASKING.store(false, Ordering::Relaxed);
+    if answer != IDYES || STATE.with(|s| s.borrow().is_none()) {
+        return; // (no state: LuxReplay was closed in the meantime)
+    }
+    // An open Settings window still shows the old settings, and Apply would bring them back.
+    close_settings_windows();
+    if let Some(ev) = quit_event() {
+        unsafe {
+            let _ = ResetEvent(ev); // windows opened from now on stay open
+        }
+    }
+    let mut problem = None;
+    match std::fs::remove_file(crate::config::config_path()) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => problem = Some(format!("The settings file could not be deleted: {e}")),
+        _ => {
+            if let Err(e) = create_config().1 {
+                problem = Some(format!("The new settings file could not be written: {e}"));
+            }
+            // The startup entry of another copy of LuxReplay is not ours to remove.
+            let startup = crate::startup::status();
+            if startup.enabled && !startup.stale {
+                if let Err(e) = crate::startup::set(false) {
+                    problem = Some(format!("Your settings were reset, but \"Start with Windows\" could not be switched off: {e}"));
+                }
+            }
+        }
+    }
+    STATE.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.cfg_mtime = cfg_mtime();
+            reload_config(hwnd, st);
+            match &problem {
+                Some(p) => {
+                    crate::log!("reset to default: {}", p);
+                    balloon(hwnd, "Reset to default", p);
+                }
+                None => balloon(hwnd, "LuxReplay", &format!("All settings are back to their defaults. Press {} to save a clip.", st.cfg.hotkey)),
+            }
+        }
+    });
+}
+
 fn launch_settings() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).arg("--settings").spawn();
@@ -617,6 +687,8 @@ unsafe fn show_menu(hwnd: HWND) {
         IDM_PAUSE,
         w!("Pause recording"),
     );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, IDM_RESET, w!("Reset to default..."));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
     let mut pt = windows::Win32::Foundation::POINT::default();
@@ -748,6 +820,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         toggle_pause(hwnd, st, false);
                     }
                 }),
+                IDM_RESET => reset_to_default(hwnd),
                 IDM_EXIT => {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -821,8 +894,7 @@ pub fn run(autostart: bool) {
         let mut cfg = Config::load();
         if !crate::config::has_encoder_settings() {
             // New installation or an update from 1.1: start with the encoder this PC has.
-            cfg.set_encoder_settings(crate::system::default_encoder_settings(&cfg));
-            let _ = cfg.save();
+            cfg = create_config().0;
         }
         if let Some(ev) = quit_event() {
             let _ = ResetEvent(ev); // the handle stays open on purpose, that keeps the event alive
