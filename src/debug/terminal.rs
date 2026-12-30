@@ -1,17 +1,20 @@
 //! The debug terminal itself: a console window with a live panel at the bottom and everything that
-//! happens scrolling by above it. At the end it offers to save a report made for an AI chat.
+//! happens scrolling by above it. By itself it only shows; nothing is written anywhere.
 //!
-//! Logging can be started and stopped with a global hotkey while the window stays minimized behind a
-//! game. The recorder owns the hotkeys and passes them on (`link::toggle_logging`).
+//! While logging is on, everything also goes into a file in the temp folder. When it is stopped, the
+//! terminal offers to save that as a report made for an AI chat. A global hotkey starts and stops
+//! logging while the window stays minimized behind a game: the recorder owns the hotkey and passes it
+//! on (`link::toggle_logging`), or opens a minimized terminal that logs from the start.
 
 use super::checks::level;
-use super::link::{on_toggle, read_msg, Listener, Msg, Rates, Snapshot, Verdict};
+use super::link::{on_toggle, read_msg, Fact, Listener, Msg, Rates, Snapshot, Verdict};
 use super::meter::{pc_facts, Meter};
-use super::report::{impact, Alert, Sample, Segment, Session, Transcript, Watch, M};
+use super::report::{impact, without_user, Alert, Sample, Segment, Session, Transcript, Watch, M};
 use crate::app;
 use crate::config::{config_dir, known_folder, Config};
 use crate::util::{fmt_mmss, local_now, unique_path};
 use std::fs::File;
+use std::io::Write;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -30,9 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const TITLE: &str = "LuxReplay - Debug terminal";
 /// Internal argument: ask whether to keep the report of a terminal that was closed with the X.
 pub const SAVE_LATER: &str = "--debug-report";
-/// Internal arguments, with --debug: opened by a hotkey, so stay in the background and wait...
-pub const MINIMIZED: &str = "--minimized";
-/// ...or start logging right away.
+/// Internal argument, with --debug: opened by the logging hotkey, so start logging right away and
+/// never come to the front.
 pub const LOG_NOW: &str = "--log";
 const TEMP_PREFIX: &str = "luxreplay-debug-";
 const CHATGPT: &str = "https://chatgpt.com/";
@@ -66,10 +68,10 @@ enum Event {
 }
 
 static EVENTS: OnceLock<Sender<Event>> = OnceLock::new();
-/// Goes up by one whenever logging starts or stops: odd while logging.
+/// Goes up by one whenever the live view starts or stops: odd while the recorder should report.
 static RUN: AtomicU32 = AtomicU32::new(0);
 
-fn is_logging(run: u32) -> bool {
+fn is_watching(run: u32) -> bool {
     run % 2 == 1 && RUN.load(Ordering::Relaxed) == run
 }
 
@@ -87,12 +89,12 @@ const STOPPED: MESSAGEBOX_STYLE = MB_ICONEXCLAMATION;
 
 /// What to do next.
 enum Next {
-    /// Go on with the same report.
+    /// Show what happens, without logging it.
+    Live,
+    /// The same, and start a new log.
+    Log,
+    /// Go on with the log that was just stopped.
     Resume,
-    /// Start a new report.
-    Fresh,
-    /// Wait until the user starts logging.
-    Wait,
     Close,
 }
 
@@ -192,7 +194,13 @@ fn cut(line: &str, width: usize) -> String {
 struct Terminal {
     screen: Screen,
     events: Receiver<Event>,
+    /// The figures since logging started, or since the live view did.
     session: Session,
+    logging: bool,
+    /// Receives everything as it happens while logging (see `log_path`).
+    file: Option<File>,
+    /// What the recorder said last about what is running.
+    facts: Vec<Fact>,
     meter: Option<Meter>,
     last: Option<Snapshot>,
     rates: Option<Rates>,
@@ -207,18 +215,19 @@ struct Terminal {
     lines: Vec<String>,
 }
 
-/// `minimized`: opened by a hotkey during a game, so never come to the front. `log_now`: don't wait
-/// for the start key.
-pub fn run(minimized: bool, log_now: bool) {
+/// `log_now`: opened by the logging hotkey, probably during a game.
+pub fn run(log_now: bool) {
     unsafe {
         let name = app::instance_name("Local\\LuxReplayDebugTerminal");
         let _one = CreateMutexW(None, true, &name);
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if minimized {
-                return beep(MB_OK); // it is open, which is all the hotkey asks for
+            if log_now {
+                return; // the hotkey was pressed twice while the first terminal was still opening
             }
             if let Ok(window) = FindWindowW(PCWSTR::null(), &HSTRING::from(TITLE)) {
-                let _ = ShowWindow(window, SW_RESTORE);
+                if IsIconic(window).as_bool() {
+                    let _ = ShowWindow(window, SW_RESTORE);
+                }
                 let _ = SetForegroundWindow(window);
             }
             return;
@@ -251,13 +260,16 @@ pub fn run(minimized: bool, log_now: bool) {
     std::thread::spawn(move || read_keys(input, keys));
     std::thread::spawn(move || read_messages(listener, tx));
 
-    if minimized {
-        beep(if log_now { STARTED } else { MB_OK });
+    if log_now {
+        beep(STARTED);
     }
     Terminal {
         screen: Screen { out, panel: 0 },
         events,
         session: new_session(),
+        logging: false,
+        file: None,
+        facts: Vec::new(),
         meter: None,
         last: None,
         rates: None,
@@ -310,8 +322,13 @@ fn read_keys(input: File, events: Sender<Event>) {
     }
 }
 
-/// Always empties the pipe right away, also while the window is busy, and closes it when the user
-/// stops: that is the sign for the recorder to stop measuring. Then it waits for the next time.
+/// The log of this terminal until the user decides whether to keep it.
+fn log_path() -> PathBuf {
+    std::env::temp_dir().join(format!("{TEMP_PREFIX}{}.txt", std::process::id()))
+}
+
+/// Always empties the pipe right away, also while the window is busy, and closes it when the live
+/// view stops: that is the sign for the recorder to stop measuring. Then it waits for the next time.
 fn read_messages(first: Listener, events: Sender<Event>) {
     let mut listener = Some(first);
     loop {
@@ -322,7 +339,7 @@ fn read_messages(first: Listener, events: Sender<Event>) {
         let Ok(pipe) = l.accept() else { continue };
         let run = RUN.load(Ordering::Relaxed);
         let mut pipe = std::io::BufReader::new(pipe);
-        while is_logging(run) {
+        while is_watching(run) {
             let Some(m) = read_msg(&mut pipe) else { break };
             let _ = events.send(Event::Msg(run, m));
         }
@@ -334,62 +351,90 @@ fn read_messages(first: Listener, events: Sender<Event>) {
 }
 
 impl Terminal {
-    /// A line on screen and in the report.
+    /// A line for the log, if there is one.
+    fn record(&mut self, line: String) {
+        if !self.logging {
+            return;
+        }
+        if let Some(f) = &mut self.file {
+            let _ = write!(f, "{}\r\n", without_user(&line));
+        }
+        self.session.transcript.push(line);
+    }
+
+    /// A line on screen and in the log.
     fn say(&mut self, color: &str, text: &str) {
         let text = plain(text);
         let time = local_now().clock();
         self.lines.push(format!("{DIM}{}{RESET} {color}{text}{RESET}", &time[..8]));
-        self.session.transcript.push(format!("[{time}] {text}"));
+        self.record(format!("[{time}] {text}"));
     }
 
     /// Belongs to the line before.
     fn detail(&mut self, color: &str, text: &str) {
         let text = plain(text);
         self.lines.push(format!("         {color}{text}{RESET}"));
-        self.session.transcript.push(format!("    {text}"));
+        self.record(format!("    {text}"));
     }
 
     fn run(mut self, log_now: bool) {
         self.lines.push(format!("{BOLD}LuxReplay debug terminal{RESET}"));
         self.lines.push("Shows what LuxReplay does and what it costs your PC. Change a setting and press Apply to see its effect.".into());
-        self.lines.push(format!("{DIM}LuxReplay only measures all this while logging is on.{RESET}\n"));
-        let mut next = if log_now { Next::Resume } else { Next::Wait };
+        self.lines.push(format!("{DIM}LuxReplay only measures all this while this window is open.{RESET}\n"));
+        let mut next = if log_now { Next::Log } else { Next::Live };
         loop {
             next = match next {
                 Next::Close => break,
-                Next::Wait => self.wait(),
-                Next::Fresh => {
-                    self.session = new_session();
-                    self.connected = false;
-                    self.seconds = 0;
-                    self.log()
+                Next::Live => {
+                    self.start_over();
+                    self.watch_recorder()
+                }
+                Next::Log => {
+                    self.start_logging();
+                    self.watch_recorder()
                 }
                 Next::Resume => {
-                    if self.connected {
-                        self.resume();
-                    }
-                    self.log()
+                    self.resume_logging();
+                    self.watch_recorder()
                 }
             };
         }
         self.screen.write("\x1b[?25h");
     }
 
-    /// Open, but not logging: LuxReplay measures nothing.
-    fn wait(&mut self) -> Next {
-        self.hotkey = Config::load().debug_toggle_hotkey;
-        let rule = format!("{DIM}{}{RESET}", "-".repeat(self.screen.size().0 - 1));
-        let keys = format!("{BOLD}[S]{RESET}{} start logging   {BOLD}[Q]{RESET} close", self.or_hotkey());
-        self.screen.update(&std::mem::take(&mut self.lines), &[rule, "Ready. Nothing is being logged yet.".into(), keys]);
-        match self.key() {
-            Some('s') => Next::Fresh,
-            Some('q') | Some('\x1b') | None => Next::Close,
-            Some(_) => Next::Wait,
+    /// Forget the figures so far.
+    fn start_over(&mut self) {
+        self.session = new_session();
+        self.watch = Watch::default(); // so that problems that are still there are mentioned again
+        self.connected = self.meter.is_some();
+        self.seconds = 0;
+    }
+
+    /// Start a new log, also in the middle of the live view.
+    fn start_logging(&mut self) {
+        self.start_over();
+        self.logging = true;
+        let file = File::create(log_path()).and_then(|mut f| {
+            // This is only ever seen if the PC crashes: stopping replaces it with the full report.
+            write!(f, "\u{feff}LuxReplay {} debug log, started {}\r\n\r\n", self.session.version, self.session.started)?;
+            Ok(f)
+        });
+        self.use_file(file);
+        self.say(GREEN, "Logging started");
+        if self.connected && !self.last.as_ref().is_some_and(|l| l.paused) && !self.facts.is_empty() {
+            // It is on screen already, but the log should be complete.
+            self.record("Recording with".into());
+            for f in std::mem::take(&mut self.facts) {
+                self.record(format!("    {}", plain(&format!("{:<18}{}", f.name, f.value))));
+                self.facts.push(f);
+            }
         }
     }
 
     /// Logging goes on after a stop, in the same report.
-    fn resume(&mut self) {
+    fn resume_logging(&mut self) {
+        self.logging = true;
+        self.use_file(File::options().append(true).open(log_path()));
         let before = std::mem::replace(&mut self.session.settings[1], current_settings());
         let changed = if before == self.session.settings[1] { "" } else { ", with settings changed in between" };
         let title = format!("after logging was stopped for a while{changed}");
@@ -397,7 +442,17 @@ impl Terminal {
         segment.changed = false;
         self.session.segments.push(segment);
         self.watch = Watch::default();
-        self.say("", &format!("Logging resumed{changed}"));
+        self.say(GREEN, &format!("Logging resumed{changed}"));
+    }
+
+    fn use_file(&mut self, file: std::io::Result<File>) {
+        self.file = match file {
+            Ok(f) => Some(f),
+            Err(e) => {
+                self.say(YELLOW, &format!("The log file can't be written ({e}). The log is only kept in this window until you save it."));
+                None
+            }
+        };
     }
 
     /// " or Ctrl+F9", if there is a hotkey.
@@ -405,13 +460,13 @@ impl Terminal {
         if self.hotkey.is_empty() { String::new() } else { format!(" or {BOLD}{}{RESET}", plain(&self.hotkey)) }
     }
 
-    /// Show what the recorder reports until the user stops it.
-    fn log(&mut self) -> Next {
+    /// Show what the recorder reports, and log it if logging is on, until the user stops the log or
+    /// closes the window.
+    fn watch_recorder(&mut self) -> Next {
         self.hotkey = Config::load().debug_toggle_hotkey;
         self.last = None;
         self.rates = None;
         let run = RUN.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut by_hotkey = false;
         let waiting_since = Instant::now();
         let mut asked: Option<Instant> = None;
         let (mut said_not_running, mut said_no_answer) = (false, false);
@@ -443,38 +498,50 @@ impl Terminal {
             }
             match self.events.recv_timeout(Duration::from_millis(500)) {
                 Ok(Event::Msg(r, m)) if r == run => self.message(m),
-                Ok(Event::Key('q')) | Ok(Event::Stop) => break,
+                Ok(Event::Key('s')) if !self.logging => self.start_logging(),
+                Ok(Event::Toggle) if !self.logging => {
+                    self.start_logging();
+                    beep(STARTED);
+                }
                 Ok(Event::Toggle) => {
-                    by_hotkey = true;
                     beep(STOPPED);
                     break;
                 }
+                Ok(Event::Key('q')) | Ok(Event::Stop) => {
+                    if self.logging {
+                        break;
+                    }
+                    return Next::Close;
+                }
                 // (messages of an earlier run are of no use any more)
                 Ok(Event::Key(_)) | Ok(Event::Msg(..)) | Err(RecvTimeoutError::Timeout) => {}
-                Ok(Event::WindowClosed) => self.window_closed(),
+                Ok(Event::WindowClosed) => self.window_closed(self.logging),
                 Ok(Event::Gone(r)) if r != run => {}
                 Ok(Event::Gone(_)) => {
-                    self.say(YELLOW, "LuxReplay has stopped, so there is nothing more to see.");
+                    self.say(YELLOW, "LuxReplay has stopped.");
                     break;
                 }
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Disconnected) => return Next::Close,
             }
         }
         RUN.fetch_add(1, Ordering::Relaxed);
         self.meter = None;
-        if self.connected {
-            self.finish()
-        } else if by_hotkey {
-            Next::Wait // never close the window behind the user's back
-        } else {
-            Next::Close
+        if !self.logging {
+            return Next::Live; // waits until LuxReplay is back
         }
+        if self.connected {
+            return self.finish();
+        }
+        self.say(YELLOW, "Logging stopped. LuxReplay had not connected yet, so there is nothing to save.");
+        self.discard_log();
+        Next::Live
     }
 
     fn message(&mut self, m: Msg) {
         match m {
             Msg::Hello { version, pid } => {
                 self.meter = Some(Meter::new(pid));
+                self.facts.clear();
                 self.connected = true;
                 self.say(GREEN, &format!("Connected to LuxReplay {version} (process {pid})"));
                 self.session.version = version;
@@ -483,13 +550,14 @@ impl Terminal {
                 let (time, text) = (plain(&time), plain(&text));
                 let bad = ["fail", "error", "refused", "not available"].iter().any(|w| text.to_lowercase().contains(w));
                 self.lines.push(format!("{DIM}{}{RESET} {}{text}{RESET}", time.get(..8).unwrap_or(&time), if bad { YELLOW } else { DIM }));
-                self.session.transcript.push(format!("[{time}] log: {text}"));
+                self.record(format!("[{time}] log: {text}"));
             }
             Msg::Session { facts } => {
                 self.say(BOLD, "Now recording with");
-                for f in facts {
+                for f in &facts {
                     self.detail("", &format!("{:<18}{}", f.name, f.value));
                 }
+                self.facts = facts;
             }
             Msg::Changed { changes, how } => {
                 self.hotkey = Config::load().debug_toggle_hotkey;
@@ -554,7 +622,7 @@ impl Terminal {
         }
         if self.seconds % 10 == 0 {
             let line = format!("[{}] figures: {}", local_now().clock(), self.sample.line());
-            self.session.transcript.push(line);
+            self.record(line);
         }
         self.seconds += 1;
         self.last = Some(now);
@@ -568,9 +636,13 @@ impl Terminal {
 
     fn panel(&self) -> Vec<String> {
         let rule = format!("{DIM}{}{RESET}", "-".repeat(self.screen.size().0 - 1));
-        let keys = format!("{BOLD}[Q]{RESET}{} stop logging, then choose whether to save a report", self.or_hotkey());
+        let keys = if self.logging {
+            format!("{RED}{BOLD}LOGGING{RESET} {}   {BOLD}[Q]{RESET}{} stop, then choose whether to save", fmt_mmss(self.seconds), self.or_hotkey())
+        } else {
+            format!("{BOLD}LIVE{RESET}, not logging   {BOLD}[S]{RESET}{} start logging to a file   {BOLD}[Q]{RESET} close", self.or_hotkey())
+        };
         let Some(now) = &self.last else {
-            return vec![rule, "Waiting for LuxReplay...".into(), format!("{BOLD}[Q]{RESET}{} stop", self.or_hotkey())];
+            return vec![rule, "Waiting for LuxReplay...".into(), keys];
         };
         let s = &self.sample;
         let row = |name: &str, text: String| format!("{BOLD}{name:<11}{RESET}{text}");
@@ -617,7 +689,7 @@ impl Terminal {
     // ---- the end --------------------------------------------------------------------------------
 
     /// The next key, or None when the window is being closed. The hotkey counts as S, because this
-    /// is only used while nothing is being logged.
+    /// is only used after logging was stopped.
     fn key(&self) -> Option<char> {
         loop {
             match self.events.recv() {
@@ -636,6 +708,10 @@ impl Terminal {
     fn finish(&mut self) -> Next {
         self.session.settings[1] = current_settings();
         self.say("", "Logging stopped");
+        self.logging = false;
+        self.file = None;
+        // Until the user has decided, so that nothing is lost whatever happens to this window.
+        let kept = std::fs::write(log_path(), for_file(&self.session.report(&[])));
         let mut lines = std::mem::take(&mut self.lines);
         if let Some(s) = self.session.segments.iter().rev().find(|s| s.seconds > 0) {
             lines.push(format!("\n{BOLD}Summary: {}, {} seconds{RESET}", s.title, s.seconds));
@@ -648,31 +724,37 @@ impl Terminal {
             let n = self.session.problems.len();
             lines.extend(self.session.problems.iter().skip(n.saturating_sub(8)).map(|p| format!("  {p}")));
         }
-        lines.push(format!("\n{BOLD}Save a report of this session to a file?{RESET}"));
+        if let Err(e) = kept {
+            lines.push(format!("\n{YELLOW}The log is only kept in this window until you save it: {e}{RESET}"));
+        }
+        lines.push(format!("\n{BOLD}Save this log as a report?{RESET}"));
         lines.push(format!("An AI such as ChatGPT or Claude can read it and suggest settings for you.\n{DIM}{PRIVACY_HINT}{RESET}\n"));
-        lines.push(format!("{BOLD}[Y]{RESET} save   {BOLD}[N]{RESET} close without saving   {BOLD}[S]{RESET}{} go on logging", self.or_hotkey()));
+        lines.push(format!("{BOLD}[Y]{RESET} save   {BOLD}[N]{RESET} don't save   {BOLD}[S]{RESET}{} go on logging", self.or_hotkey()));
         self.screen.update(&lines, &[]);
-        loop {
+        let path = loop {
             match self.key() {
-                None => self.window_closed(),
-                Some('y') | Some('\r') => break,
-                Some('n') | Some('\x1b') => return Next::Close,
+                None => self.window_closed(true),
+                Some('n') => {
+                    self.discard_log();
+                    self.lines.push(format!("\n{DIM}Not saved. Back to the live view.{RESET}\n"));
+                    return Next::Live;
+                }
                 Some('s') => return Next::Resume,
+                // Saved first and completed afterwards, so that nothing is lost if the window is closed.
+                Some('y') | Some('\r') => match save(&self.session.report(&[])) {
+                    Ok(p) => break p,
+                    Err(e) => self.screen.write(&format!(
+                        "\n{RED}The report could not be saved: {e}{RESET}\n{BOLD}[Y]{RESET} try again   {BOLD}[N]{RESET} don't save   {BOLD}[S]{RESET} go on logging\n"
+                    )),
+                },
                 Some(_) => {}
             }
-        }
-        // Saved first and completed afterwards, so that nothing is lost if the window is closed.
-        let path = match save(&self.session.report(&[])) {
-            Ok(p) => p,
-            Err(e) => {
-                self.screen.write(&format!("\n{RED}The report could not be saved: {e}{RESET}\nPress S to go on logging, or any other key to close.\n"));
-                return if self.key() == Some('s') { Next::Resume } else { Next::Close };
-            }
         };
+        self.discard_log();
         self.screen.write("\nChecking which encoders this PC has, so the AI can suggest them...\n");
         let _ = std::fs::write(&path, for_file(&self.session.report(&crate::system::probe_encoders())));
         self.screen.write(&format!(
-            "\n{GREEN}Saved:{RESET} {}\n\n{BOLD}What now?{RESET}\n{UPLOAD_HINT}\n\n{BOLD}[1]{RESET} open ChatGPT   {BOLD}[2]{RESET} open Claude   {BOLD}[3]{RESET} show the file   {BOLD}[S]{RESET}{} start a new log   {BOLD}[Enter]{RESET} close\n",
+            "\n{GREEN}Saved:{RESET} {}\n\n{BOLD}What now?{RESET}\n{UPLOAD_HINT}\n\n{BOLD}[1]{RESET} open ChatGPT   {BOLD}[2]{RESET} open Claude   {BOLD}[3]{RESET} show the file   {BOLD}[S]{RESET}{} start a new log   {BOLD}[Enter]{RESET} back to the live view   {BOLD}[Q]{RESET} close\n",
             path.display(), self.or_hotkey()
         ));
         while let Some(c) = self.key() {
@@ -686,25 +768,39 @@ impl Terminal {
                     open_website(CLAUDE);
                 }
                 '3' => show_file(&path),
-                's' => return Next::Fresh,
-                '\r' | '\x1b' | 'q' => return Next::Close,
+                's' => return Next::Log,
+                '\r' | '\x1b' => {
+                    self.lines.push(String::new());
+                    return Next::Live;
+                }
+                'q' => return Next::Close,
                 _ => {}
             }
         }
         Next::Close
     }
 
-    /// There is no window left to ask in, and only a few seconds: put the report aside and let a
-    /// process without a console ask.
-    fn window_closed(&mut self) -> ! {
-        if self.seconds > 0 {
+    /// Stop logging and delete the file in the temp folder.
+    fn discard_log(&mut self) {
+        self.logging = false;
+        self.file = None;
+        let _ = std::fs::remove_file(log_path());
+    }
+
+    /// There is no window left to ask in, and only a few seconds: let a process without a console ask
+    /// whether to save the log, if there is one (`unsaved`).
+    fn window_closed(&mut self, unsaved: bool) -> ! {
+        if unsaved && self.seconds > 0 {
             self.session.settings[1] = current_settings();
-            let path = std::env::temp_dir().join(format!("{TEMP_PREFIX}{}.txt", std::process::id()));
+            self.file = None;
+            let path = log_path();
             if std::fs::write(&path, for_file(&self.session.report(&[]))).is_ok() {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe).arg(SAVE_LATER).arg(path).spawn();
                 }
             }
+        } else if unsaved {
+            self.discard_log();
         }
         std::process::exit(0);
     }

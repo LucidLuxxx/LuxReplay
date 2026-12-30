@@ -170,9 +170,8 @@ pub struct Config {
     pub hotkey: String,
     /// Optional hotkey that pauses and resumes recording. Empty = none.
     pub pause_hotkey: String,
-    /// Optional hotkey that opens the debug terminal minimized, ready to log. Empty = none.
-    pub debug_open_hotkey: String,
-    /// Optional hotkey that starts and stops logging in the debug terminal. Empty = none.
+    /// Optional hotkey that starts and stops logging in the debug terminal, and opens it minimized if
+    /// necessary. Empty = none.
     pub debug_toggle_hotkey: String,
     pub save_dir: String,
     /// 0 = primary monitor, otherwise the monitor number shown in Settings (1, 2, 3, ... in
@@ -259,7 +258,6 @@ impl Default for Config {
             // Side by side, and with modifiers so that no game control sets them off. Not F12: Windows
             // reserves it for debuggers.
             pause_hotkey: "Ctrl+Shift+F9".to_string(),
-            debug_open_hotkey: "Ctrl+Shift+F7".to_string(),
             debug_toggle_hotkey: "Ctrl+Shift+F8".to_string(),
             save_dir: default_save_dir(),
             monitor: 0,
@@ -323,7 +321,8 @@ pub fn config_dir() -> PathBuf {
 }
 
 /// Settings older versions had. `quality` was replaced by the encoder settings in 1.2.
-const RETIRED_KEYS: [&str; 1] = ["quality"];
+/// `debug_open_hotkey` only existed in a beta of 1.2.
+const RETIRED_KEYS: [&str; 2] = ["quality", "debug_open_hotkey"];
 
 /// "Pause recording" survives a restart: while paused, an empty marker file `paused` sits next to
 /// config.toml. (A separate file, so saving settings can never overwrite it.)
@@ -463,7 +462,7 @@ impl Config {
             self.hotkey = Config::default().hotkey;
         }
         let mut taken = vec![self.hotkey.trim().to_ascii_lowercase()];
-        for keys in [&mut self.pause_hotkey, &mut self.debug_open_hotkey, &mut self.debug_toggle_hotkey] {
+        for keys in [&mut self.pause_hotkey, &mut self.debug_toggle_hotkey] {
             *keys = keys.trim().to_string();
             let same = keys.to_ascii_lowercase();
             if taken.contains(&same) {
@@ -732,7 +731,7 @@ mod tests {
         let mut c = d.clone();
         c.sanitize();
         assert!(c == d, "none of them is dropped as a duplicate");
-        for keys in [&d.hotkey, &d.pause_hotkey, &d.debug_open_hotkey, &d.debug_toggle_hotkey] {
+        for keys in [&d.hotkey, &d.pause_hotkey, &d.debug_toggle_hotkey] {
             let h = crate::hotkey::parse(keys).unwrap();
             assert!(h.modifiers.count_ones() >= 2, "{keys} is too easy to press by accident");
             assert_eq!(&crate::hotkey::format(h), keys);
@@ -740,17 +739,17 @@ mod tests {
     }
 
     #[test]
-    fn debug_hotkeys_are_optional_and_every_hotkey_does_one_thing() {
-        let cleared = Config::parse_lenient("debug_open_hotkey = \"\"\ndebug_toggle_hotkey = \"\"\n").0;
-        assert!(cleared.debug_open_hotkey.is_empty() && cleared.debug_toggle_hotkey.is_empty());
+    fn the_debug_hotkey_is_optional_and_every_hotkey_does_one_thing() {
+        // (debug_open_hotkey only existed in a beta)
+        let (cleared, problems) = Config::parse_lenient("debug_open_hotkey = \"Alt+F7\"\ndebug_toggle_hotkey = \"\"\n");
+        assert!(cleared.debug_toggle_hotkey.is_empty() && problems.is_empty());
         let mut c = Config {
             pause_hotkey: "Alt+F8".into(),
-            debug_open_hotkey: "alt+f8".into(),
-            debug_toggle_hotkey: " Alt+F7 ".into(),
+            debug_toggle_hotkey: " alt+f8 ".into(),
             ..Config::default()
         };
         c.sanitize();
-        assert_eq!((c.pause_hotkey.as_str(), c.debug_open_hotkey.as_str(), c.debug_toggle_hotkey.as_str()), ("Alt+F8", "", "Alt+F7"));
+        assert_eq!((c.pause_hotkey.as_str(), c.debug_toggle_hotkey.as_str()), ("Alt+F8", ""));
         assert!(!c.needs_restart(&Config::default()));
     }
 

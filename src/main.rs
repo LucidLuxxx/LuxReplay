@@ -41,10 +41,7 @@ fn main() {
     // The debug terminal doesn't need FFmpeg, and is most useful when something is wrong.
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--debug") {
-        // Opened by hand it logs right away; opened by a hotkey it waits, unless told otherwise.
-        let has = |arg| args.iter().any(|a| a == arg);
-        let minimized = has(debug::terminal::MINIMIZED);
-        return debug::terminal::run(minimized, !minimized || has(debug::terminal::LOG_NOW));
+        return debug::terminal::run(args.iter().any(|a| a == debug::terminal::LOG_NOW));
     }
     if let Some(i) = args.iter().position(|a| a == debug::terminal::SAVE_LATER) {
         return debug::terminal::offer_to_save(args.get(i + 1));

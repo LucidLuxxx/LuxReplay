@@ -9,7 +9,7 @@ use crate::util::fmt_mmss;
 use Verdict::{Note, Ok as Good, Problem};
 
 /// (key in config.toml, name in the Settings window)
-const NAMES: [(&str, &str); 39] = [
+const NAMES: [(&str, &str); 38] = [
     ("resolution", "Resolution"),
     ("fps", "Frame rate"),
     ("record_format", "Recording format"),
@@ -36,7 +36,6 @@ const NAMES: [(&str, &str); 39] = [
     ("replay_seconds", "Replay length"),
     ("hotkey", "Save hotkey"),
     ("pause_hotkey", "Pause hotkey"),
-    ("debug_open_hotkey", "Open debug terminal hotkey"),
     ("debug_toggle_hotkey", "Start / stop logging hotkey"),
     ("save_dir", "Save folder"),
     ("monitor", "Monitor"),
@@ -164,7 +163,7 @@ fn check_one(key: &str, cfg: &Config, st: &State) -> Answer {
     // Settings that have nothing to do with a running recording.
     match key {
         "cpu_priority" => return priority(st.cpu_priority.map(|p| (p == cfg.cpu_priority, p.label()))),
-        "hotkey" | "pause_hotkey" | "debug_open_hotkey" | "debug_toggle_hotkey" => {
+        "hotkey" | "pause_hotkey" | "debug_toggle_hotkey" => {
             let keys = value(cfg, key);
             return if keys == "none" { say(Good, "removed") } else { hotkey(&keys, !st.refused_hotkeys.contains(&key)) };
         }

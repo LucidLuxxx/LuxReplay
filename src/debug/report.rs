@@ -339,7 +339,7 @@ impl Session {
         section("Settings at the end", if same { "unchanged".into() } else { self.settings[1].clone() });
         section("What this PC can use", choices(encoders));
         section("Everything that happened", self.transcript.text());
-        scrub(o.trim_start(), &std::env::var("USERPROFILE").unwrap_or_default())
+        without_user(o.trim_start())
     }
 }
 
@@ -376,6 +376,10 @@ fn choices(encoders: &[EncoderCaps]) -> String {
 }
 
 /// The report is meant to be uploaded, so the user's name (part of most paths) has no place in it.
+pub fn without_user(text: &str) -> String {
+    scrub(text, &std::env::var("USERPROFILE").unwrap_or_default())
+}
+
 fn scrub(text: &str, profile: &str) -> String {
     if profile.len() < 4 {
         return text.to_string();

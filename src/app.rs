@@ -37,8 +37,7 @@ const WM_RESTART: u32 = WM_APP + 2;
 const WM_DEBUG: u32 = WM_APP + 3;
 const ID_HOTKEY: i32 = 1;
 const ID_PAUSE_HOTKEY: i32 = 2;
-const ID_DEBUG_OPEN_HOTKEY: i32 = 3;
-const ID_DEBUG_TOGGLE_HOTKEY: i32 = 4;
+const ID_DEBUG_TOGGLE_HOTKEY: i32 = 3;
 const TIMER_CFG: usize = 1;
 const TIMER_RESUME: usize = 2;
 /// Only runs while a debug terminal is open.
@@ -165,7 +164,7 @@ fn register_hotkey(hwnd: HWND, id: i32, s: &str) -> bool {
 }
 
 fn unregister_hotkeys(hwnd: HWND) {
-    for id in [ID_HOTKEY, ID_PAUSE_HOTKEY, ID_DEBUG_OPEN_HOTKEY, ID_DEBUG_TOGGLE_HOTKEY] {
+    for id in [ID_HOTKEY, ID_PAUSE_HOTKEY, ID_DEBUG_TOGGLE_HOTKEY] {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), id);
         }
@@ -180,7 +179,6 @@ fn register_hotkeys(hwnd: HWND, st: &mut State) {
     for (id, key, title, keys) in [
         (ID_HOTKEY, "hotkey", "Hotkey not available", &st.cfg.hotkey),
         (ID_PAUSE_HOTKEY, "pause_hotkey", "Pause hotkey not available", &st.cfg.pause_hotkey),
-        (ID_DEBUG_OPEN_HOTKEY, "debug_open_hotkey", "Debug terminal hotkey not available", &st.cfg.debug_open_hotkey),
         (ID_DEBUG_TOGGLE_HOTKEY, "debug_toggle_hotkey", "Debug logging hotkey not available", &st.cfg.debug_toggle_hotkey),
     ] {
         if !keys.is_empty() && !register_hotkey(hwnd, id, keys) {
@@ -646,20 +644,18 @@ fn launch_settings() {
     }
 }
 
-/// A window of its own for the debug terminal; see src/debug.
+/// Open the debug terminal, or bring it to the front if it is open already; see src/debug.
 pub fn launch_debug_terminal() -> std::io::Result<()> {
     std::process::Command::new(std::env::current_exe()?).arg("--debug").spawn().map(|_| ())
 }
 
-/// From a hotkey, so probably in the middle of a game: the window must not take the focus.
-fn launch_debug_terminal_minimized(log_now: bool) {
+/// Open the debug terminal and start logging. From the hotkey, so probably in the middle of a game:
+/// the window must not take the focus.
+fn launch_debug_terminal_logging() {
     use std::os::windows::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else { return };
     let mut c = std::process::Command::new(exe);
-    c.args(["--debug", terminal::MINIMIZED]).show_window(SW_SHOWMINNOACTIVE.0 as u16);
-    if log_now {
-        c.arg(terminal::LOG_NOW);
-    }
+    c.args(["--debug", terminal::LOG_NOW]).show_window(SW_SHOWMINNOACTIVE.0 as u16);
     if let Err(e) = c.spawn() {
         crate::log!("could not open the debug terminal: {}", e);
     }
@@ -702,11 +698,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_HOTKEY => {
             match wp.0 as i32 {
-                ID_DEBUG_OPEN_HOTKEY => launch_debug_terminal_minimized(false),
                 ID_DEBUG_TOGGLE_HOTKEY => {
                     // Without a terminal, one key press is enough to open it and start.
                     if !link::toggle_logging() {
-                        launch_debug_terminal_minimized(true);
+                        launch_debug_terminal_logging();
                     }
                 }
                 id => STATE.with(|s| {

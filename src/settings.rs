@@ -130,7 +130,6 @@ fn reset_page(cfg: &mut Config, page: Page, encoder: EncoderSettings) {
         Page::Hotkeys => {
             cfg.hotkey = d.hotkey;
             cfg.pause_hotkey = d.pause_hotkey;
-            cfg.debug_open_hotkey = d.debug_open_hotkey;
             cfg.debug_toggle_hotkey = d.debug_toggle_hotkey;
         }
         Page::General => {
@@ -149,18 +148,16 @@ const SEPARATE_MIC: &str = "Separate audio track";
 enum HotkeyTarget {
     Save,
     Pause,
-    DebugOpen,
     DebugToggle,
 }
 
 impl HotkeyTarget {
-    const ALL: [HotkeyTarget; 4] = [HotkeyTarget::Save, HotkeyTarget::Pause, HotkeyTarget::DebugOpen, HotkeyTarget::DebugToggle];
+    const ALL: [HotkeyTarget; 3] = [HotkeyTarget::Save, HotkeyTarget::Pause, HotkeyTarget::DebugToggle];
 
     fn keys(self, cfg: &mut Config) -> &mut String {
         match self {
             HotkeyTarget::Save => &mut cfg.hotkey,
             HotkeyTarget::Pause => &mut cfg.pause_hotkey,
-            HotkeyTarget::DebugOpen => &mut cfg.debug_open_hotkey,
             HotkeyTarget::DebugToggle => &mut cfg.debug_toggle_hotkey,
         }
     }
@@ -169,7 +166,6 @@ impl HotkeyTarget {
         match self {
             HotkeyTarget::Save => "Save clip",
             HotkeyTarget::Pause => "Pause / resume",
-            HotkeyTarget::DebugOpen => "Open debug terminal",
             HotkeyTarget::DebugToggle => "Start / stop logging",
         }
     }
@@ -682,10 +678,9 @@ impl Settings {
         });
         card(ui, "Debugging", |ui| {
             self.hotkey_rows(ui, &[
-                (HotkeyTarget::DebugOpen, "Optional. Opens it minimized and ready, without leaving your game."),
-                (HotkeyTarget::DebugToggle, "Optional. Also opens the terminal if it isn't open yet."),
+                (HotkeyTarget::DebugToggle, "Optional. Opens the debug terminal minimized if it isn't open yet."),
             ]);
-            hint(ui, "You hear a beep when logging starts or stops (if sounds are on). After your game, open the terminal from the taskbar to look at the results and save a report.");
+            hint(ui, "Press it in your game to start logging to a file, and again to stop. You hear a beep each time (if sounds are on). The terminal stays open in the background: open it after your game to look at the results and save them.");
         });
         if !self.hotkey_msg.is_empty() {
             ui.colored_label(warn_color(ui), &self.hotkey_msg);
@@ -750,10 +745,10 @@ impl Settings {
             });
         });
         card(ui, "Debugging", |ui| {
-            row(ui, "Debug terminal", "LuxReplay only measures this while the terminal is open.", |ui| {
+            row(ui, "Debug terminal", "Live view only. Nothing is written to a file until you start logging.", |ui| {
                 if ui.button("Open debug terminal").clicked() {
                     self.status = match app::launch_debug_terminal() {
-                        Ok(()) => "The debug terminal is open. Change a setting and press Apply to see its effect there.".into(),
+                        Ok(()) => "The debug terminal is open. Press S in it to log to a file. Change a setting and press Apply to see its effect there.".into(),
                         Err(e) => format!("Could not open the debug terminal: {e}"),
                     };
                 }
@@ -1096,7 +1091,6 @@ mod tests {
             replay_seconds: 10,
             hotkey: "Alt+F9".into(),
             pause_hotkey: "Alt+F8".into(),
-            debug_open_hotkey: "Alt+F7".into(),
             debug_toggle_hotkey: "Alt+F6".into(),
             save_dir: "X:\\clips".into(),
             monitor: 2,
