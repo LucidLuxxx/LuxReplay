@@ -67,12 +67,13 @@ impl Drop for Sleeper {
     }
 }
 
-struct MmcssGuard {
+/// Tells Windows that this thread does multimedia work, until it is dropped.
+pub struct MmcssGuard {
     handle: Option<HANDLE>,
 }
 
 impl MmcssGuard {
-    fn register(task: windows::core::PCWSTR, label: &str) -> Self {
+    pub fn register(task: windows::core::PCWSTR, label: &str) -> Self {
         let mut task_index = 0u32;
         let handle = match unsafe { AvSetMmThreadCharacteristicsW(task, &mut task_index) } {
             Ok(handle) => {
@@ -215,7 +216,6 @@ impl Pipeline {
             mic_peak: AtomicU32::new(0),
         });
         let stop = Arc::new(AtomicBool::new(false));
-
 
         let slots = encoder.settings.frames_held() + SPARE_SLOTS;
         let (tx, rx) = sync_channel::<FrameJob>(slots);

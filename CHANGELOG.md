@@ -20,6 +20,7 @@
 - **Separate microphone track:** choose under Settings > Audio whether your voice is mixed into the desktop sound (as before) or saved as an audio track of its own for editing.
 - **Seven audio encoders** and audio bitrates from 64 to 320 Kbps.
 - **Settings only shows what works on your PC:** encoders are tried out first, and frame rates and resolutions follow your monitor. If an encoder stops working, LuxReplay switches to one that does and tells you.
+- A typo in `config.toml` that makes the whole file unreadable no longer wipes your settings at the next start. Correct it and they are back.
 - New file name prefix setting.
 - Clips now end at the moment you press the hotkey.
 - The download is larger because it includes the FFmpeg libraries.

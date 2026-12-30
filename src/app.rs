@@ -892,7 +892,7 @@ pub fn run(autostart: bool) {
         .expect("create window");
 
         let mut cfg = Config::load();
-        if !crate::config::has_encoder_settings() {
+        if crate::config::needs_encoder_settings() {
             // New installation or an update from 1.1: start with the encoder this PC has.
             cfg = create_config().0;
         }

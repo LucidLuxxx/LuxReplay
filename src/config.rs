@@ -355,12 +355,34 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
-/// False on the first start and right after an update from a version that had quality presets.
-pub fn has_encoder_settings() -> bool {
-    std::fs::read_to_string(config_path())
-        .ok()
-        .and_then(|t| t.parse::<toml::Table>().ok())
-        .is_some_and(|t| t.contains_key("video_encoder"))
+/// True on the first start and right after an update from a version that had quality presets.
+pub fn needs_encoder_settings() -> bool {
+    lacks_encoder_settings(std::fs::read_to_string(config_path()))
+}
+
+/// A file that can't be read or has a typo in it is left alone: writing a new one would throw away
+/// all of the user's settings.
+fn lacks_encoder_settings(file: std::io::Result<String>) -> bool {
+    match file {
+        Ok(text) => without_bom(&text).parse::<toml::Table>().is_ok_and(|t| !t.contains_key("video_encoder")),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Some editors put an invisible mark at the start of a file.
+fn without_bom(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
+}
+
+/// Replaces the file in one step, so that nobody ever reads half of it (the recorder watches it) and
+/// a crash can't leave a broken one behind.
+fn replace_file(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let new = path.with_extension(format!("{}.tmp", std::process::id()));
+    let r = std::fs::write(&new, text).and_then(|_| std::fs::rename(&new, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    r
 }
 
 impl Config {
@@ -381,7 +403,7 @@ impl Config {
     /// Read config.toml text, keeping every setting that is fine and falling back to the default
     /// for only the ones that are not (a wrong value or a typo must not reset everything else).
     pub fn parse_lenient(text: &str) -> (Config, Vec<String>) {
-        let Ok(user) = text.parse::<toml::Table>() else {
+        let Ok(user) = without_bom(text).parse::<toml::Table>() else {
             return (Config::default(), vec!["the file is not valid TOML, so all defaults are used".into()]);
         };
         let mut merged = toml::to_string(&Config::default())
@@ -416,7 +438,7 @@ impl Config {
     pub fn save(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(config_dir())?;
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(config_path(), text)
+        replace_file(&config_path(), &text)
     }
 
     pub fn sanitize(&mut self) {
@@ -676,6 +698,32 @@ mod tests {
         let mut ok = Config { pause_hotkey: " Ctrl+Shift+F11 ".into(), ..Config::default() };
         ok.sanitize();
         assert_eq!(ok.pause_hotkey, "Ctrl+Shift+F11");
+    }
+
+    #[test]
+    fn a_config_with_a_typo_is_never_overwritten_at_startup() {
+        let file = |t: &str| Ok(t.to_string());
+        assert!(lacks_encoder_settings(Err(std::io::ErrorKind::NotFound.into())), "first start");
+        assert!(lacks_encoder_settings(file("quality = \"high\"\n")), "update from 1.1");
+        assert!(!lacks_encoder_settings(file("video_encoder = \"x264\"\n")));
+        assert!(!lacks_encoder_settings(file("\u{feff}video_encoder = \"x264\"\n")));
+        assert!(!lacks_encoder_settings(file("fps = 30\nfile_prefix = \"MyGame\n")), "a missing quote");
+        assert!(!lacks_encoder_settings(Err(std::io::ErrorKind::PermissionDenied.into())), "in use by another program");
+        let (c, problems) = Config::parse_lenient("\u{feff}fps = 30\n");
+        assert_eq!((c.fps, problems.len()), (30, 0));
+    }
+
+    #[test]
+    fn saving_replaces_the_file_and_leaves_nothing_else_behind() {
+        let dir = std::env::temp_dir().join(format!("luxreplay-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        for text in ["fps = 30\n", "fps = 60\n"] {
+            replace_file(&path, text).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

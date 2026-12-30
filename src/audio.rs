@@ -4,56 +4,21 @@
 
 use crate::ffmpeg::AudioEnc;
 use crate::mixer::{Mixer, Src, RATE as MIX_RATE};
-use crate::pipeline::Shared;
+use crate::pipeline::{MmcssGuard, Shared};
 use crate::ring::{Packet, HNS};
 use bytes::Bytes;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{w, Result as WinResult};
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
-};
 
 const RATE: i64 = 48_000;
 const CHANNELS: u32 = 2;
 const BYTES_PER_FRAME: usize = 8; // 32-bit float stereo
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-
-struct MmcssGuard {
-    handle: Option<HANDLE>,
-}
-
-impl MmcssGuard {
-    fn register(task: windows::core::PCWSTR, label: &str) -> Self {
-        let mut task_index = 0u32;
-        let handle = match unsafe { AvSetMmThreadCharacteristicsW(task, &mut task_index) } {
-            Ok(handle) => {
-                crate::log!("MMCSS {} registration succeeded (task index {})", label, task_index);
-                Some(handle)
-            }
-            Err(e) => {
-                crate::log!("MMCSS {} registration failed: {}", label, e);
-                None
-            }
-        };
-        MmcssGuard { handle }
-    }
-}
-
-impl Drop for MmcssGuard {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle {
-            unsafe {
-                let _ = AvRevertMmThreadCharacteristics(handle);
-            }
-        }
-    }
-}
 
 pub fn spawn(shared: Arc<Shared>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
