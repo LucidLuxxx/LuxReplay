@@ -86,9 +86,27 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 
 **Defaults** resets only the settings on the page you are looking at. Nothing is saved until you press **Apply**.
 
+### Debug terminal
+
+**Settings > General > Open debug terminal** (or the tray menu) opens a terminal window that shows what LuxReplay is doing
+and what it costs your PC:
+
+- **Live figures**, once a second: frames encoded, repeated and lost, time per frame, bitrate, GPU encoder use, CPU, RAM and
+  video memory, replay buffer, and sound and microphone levels.
+- **Every change you apply** in Settings: what changed, whether it is really in force (as reported by the encoder and
+  Windows), and after about 15 seconds how the figures moved compared with before.
+- **Problems** such as lost frames, a full memory limit or a microphone that isn't delivering, and all log messages.
+
+Press **Q** to stop (or just close the window). You can then save a report to `LuxReplay-Reports` in your Documents folder and
+upload it to an AI of your choice, such as ChatGPT or Claude, for a summary and suggested settings: the file begins with
+instructions for the AI. It holds your settings, hardware and measurements, but no video or sound, and the name of your
+user folder is removed. LuxReplay never uploads anything itself.
+
+LuxReplay only measures and reports while the terminal is open. When it is closed, nothing of this runs.
+
 ### Tray menu
 
-Save now, Settings, Open clips folder, Pause recording, Exit. A paused recorder stays paused after you
+Save now, Settings, Open clips folder, Debug terminal, Pause recording, Exit. A paused recorder stays paused after you
 exit and restart LuxReplay (or restart the PC) until you un-pause it from the same menu.
 
 ### Advanced options (`config.toml`)
@@ -143,7 +161,7 @@ tells you at startup; pick another one in Settings.
 **Hotkey works but the clip is empty or very short.** Wait a few seconds after starting LuxReplay (or
 after a restart of the capture) so the buffer has something in it.
 
-**Anything else.** Set `debug_log = true` in `config.toml`, restart LuxReplay, reproduce the problem,
+**Anything else.** Open the debug terminal (Settings > General) and see what it reports. For problems at startup, set `debug_log = true` in `config.toml`, restart LuxReplay, reproduce the problem,
 then look at `%APPDATA%\LuxReplay\luxreplay.log`. It records which encoder was chosen and what failed.
 Attach it if you open an issue.
 
@@ -188,6 +206,7 @@ Windows install without the Visual C++ Redistributable.
 | Saving | `src/mux.rs` | Writes the packets to the chosen format without re-encoding. |
 | Tray, hotkey | `src/app.rs`, `src/hotkey.rs` | Hidden window, tray icon, global hotkey. |
 | Settings window | `src/settings.rs` | egui. It runs as a separate short-lived process (`LuxReplay.exe --settings`), so no UI code is loaded while you game. |
+| Debug terminal | `src/debug/` | A separate process (`LuxReplay.exe --debug`). The recorder reports to it through a named pipe, only while it is open; CPU and GPU use are measured by the terminal itself. |
 | Start with Windows | `src/startup.rs` | Task Scheduler task via `schtasks.exe`. |
 | Config | `src/config.rs` | TOML file in `%APPDATA%\LuxReplay`. |
 

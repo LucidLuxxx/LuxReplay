@@ -713,6 +713,17 @@ impl Settings {
                 });
             });
         });
+        card(ui, "Debugging", |ui| {
+            row(ui, "Debug terminal", "LuxReplay only measures this while the terminal is open.", |ui| {
+                if ui.button("Open debug terminal").clicked() {
+                    self.status = match app::launch_debug_terminal() {
+                        Ok(()) => "The debug terminal is open. Change a setting and press Apply to see its effect there.".into(),
+                        Err(e) => format!("Could not open the debug terminal: {e}"),
+                    };
+                }
+            });
+            hint(ui, "Shows live what LuxReplay does and what it costs your PC, checks every change you apply, and can save a report that an AI such as ChatGPT or Claude can explain.");
+        });
         card(ui, "This PC", |ui| {
             if self.probe.is_some() {
                 hint(ui, "Checking which encoders work...");

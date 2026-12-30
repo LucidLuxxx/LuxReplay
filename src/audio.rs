@@ -7,7 +7,7 @@ use crate::mixer::{Mixer, Src, RATE as MIX_RATE};
 use crate::pipeline::Shared;
 use crate::ring::{Packet, HNS};
 use bytes::Bytes;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{w, Result as WinResult};
@@ -142,7 +142,7 @@ impl Source {
     }
 
     /// Move everything the device has captured so far into the mixer.
-    unsafe fn drain(&self, which: Src, mixer: &mut Mixer, base: i64) -> WinResult<()> {
+    unsafe fn drain(&self, which: Src, mixer: &mut Mixer, base: i64, peak: &AtomicU32) -> WinResult<()> {
         loop {
             if self.capture.GetNextPacketSize()? == 0 {
                 return Ok(());
@@ -159,6 +159,11 @@ impl Source {
             } else {
                 let bytes = std::slice::from_raw_parts(data, frames as usize * BYTES_PER_FRAME);
                 let pcm: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                if crate::logger::live() {
+                    // positive floats sort like their bits
+                    let loudest = pcm.iter().fold(0f32, |a, s| a.max(s.abs()));
+                    peak.fetch_max(loudest.to_bits(), Ordering::Relaxed);
+                }
                 mixer.push(which, ts_frame, frames as usize, Some(&pcm));
             }
             self.capture.ReleaseBuffer(frames)?;
@@ -210,7 +215,7 @@ fn run_session(shared: &Shared, stop: &AtomicBool) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(10));
 
             mixer.set_mic_gain(shared.mic_boost_percent.load(Ordering::Relaxed) as f32 / 100.0);
-            desktop.drain(Src::Desktop, &mut mixer, base).map_err(|e| e.to_string())?;
+            desktop.drain(Src::Desktop, &mut mixer, base, &shared.desktop_peak).map_err(|e| e.to_string())?;
 
             if shared.mic_enabled {
                 if mic.is_none() && Instant::now() >= mic_retry_at {
@@ -229,7 +234,7 @@ fn run_session(shared: &Shared, stop: &AtomicBool) -> Result<(), String> {
                 }
                 let mut mic_failed = false;
                 if let Some(m) = &mic {
-                    if let Err(e) = m.drain(Src::Mic, &mut mixer, base) {
+                    if let Err(e) = m.drain(Src::Mic, &mut mixer, base, &shared.mic_peak) {
                         crate::log!("audio: microphone stopped: {}", e);
                         mic_failed = true;
                     }

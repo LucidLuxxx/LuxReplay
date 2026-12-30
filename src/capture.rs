@@ -32,7 +32,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 /// encoder can never grow memory or stall the game.
 pub const SPARE_SLOTS: usize = 8;
 
-/// Where frames go, for the optional debug log (a few relaxed atomic adds per frame).
+/// Where frames go, for the debug log and the debug terminal (a few relaxed atomic adds per frame).
 #[derive(Default)]
 pub struct Stats {
     /// Frames Windows delivered to us (the source's real frame rate).
@@ -45,6 +45,14 @@ pub struct Stats {
     pub superseded: std::sync::atomic::AtomicU64,
     /// Output frames that re-used the previous capture because the screen hadn't changed.
     pub duplicated: std::sync::atomic::AtomicU64,
+    /// The rest is only kept up to date while a debug terminal is open.
+    pub encoded: std::sync::atomic::AtomicU64,
+    pub encoded_bytes: std::sync::atomic::AtomicU64,
+    /// Output frames left out because the encoder fell too far behind.
+    pub skipped: std::sync::atomic::AtomicU64,
+    /// Microseconds spent in the encoder, in total and for the slowest frame since the last look.
+    pub encode_us: std::sync::atomic::AtomicU64,
+    pub encode_max_us: std::sync::atomic::AtomicU64,
 }
 
 pub fn fail(msg: &str) -> Error {

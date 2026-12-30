@@ -44,9 +44,20 @@ impl VideoRing {
         self.trim();
     }
 
-    #[cfg(test)]
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// How much footage is in the buffer.
+    pub fn seconds(&self) -> f64 {
+        match (self.gops.front(), self.newest_pts()) {
+            (Some(g), Some(newest)) => (newest - g.start) as f64 / HNS as f64,
+            _ => 0.0,
+        }
     }
 
     pub fn push(&mut self, p: Packet) {
@@ -121,6 +132,10 @@ impl AudioRing {
         self.packets.clear();
     }
 
+    pub fn bytes(&self) -> usize {
+        self.packets.iter().map(|p| p.data.len()).sum()
+    }
+
     fn trim(&mut self) {
         let Some(newest) = self.packets.back().map(|p| p.pts) else { return };
         while let Some(front) = self.packets.front() {
@@ -162,6 +177,7 @@ mod tests {
         assert!(span >= 10.0 - 1e-6 && span < 12.1, "span {span}");
         // memory is bounded: ~ (10 s + one 2 s GOP) of 60 fps
         assert!(r.bytes() <= 1000 * 60 * 13, "bytes {}", r.bytes());
+        assert!((r.seconds() - span).abs() < 2.1, "{} s buffered", r.seconds());
     }
 
     #[test]

@@ -2,18 +2,19 @@
 //! toolkit; "Settings" launches this same exe with --settings in its own short-lived process.
 
 use crate::config::{Config, CpuPriority, GpuPriority};
+use crate::debug::{checks, link};
 use crate::hotkey;
 use crate::pipeline::Pipeline;
 use crate::util;
 use std::cell::RefCell;
 use std::time::SystemTime;
-use windows::core::{w, PCSTR, PCWSTR};
+use windows::core::{w, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcess, ResetEvent, SetEvent, GetPriorityClass, ProcessPowerThrottling, SetPriorityClass,
     SetProcessInformation, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
-    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
 };
@@ -31,15 +32,20 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_RESTART: u32 = WM_APP + 2;
+/// Sent by a debug terminal that wants reports; wParam is its process id.
+const WM_DEBUG: u32 = WM_APP + 3;
 const ID_HOTKEY: i32 = 1;
 const ID_PAUSE_HOTKEY: i32 = 2;
 const TIMER_CFG: usize = 1;
 const TIMER_RESUME: usize = 2;
+/// Only runs while a debug terminal is open.
+const TIMER_DEBUG: usize = 3;
 const IDM_SAVE: usize = 1001;
 const IDM_SETTINGS: usize = 1002;
 const IDM_FOLDER: usize = 1003;
 const IDM_PAUSE: usize = 1004;
 const IDM_EXIT: usize = 1005;
+const IDM_DEBUG: usize = 1006;
 
 struct State {
     cfg: Config,
@@ -48,7 +54,17 @@ struct State {
     paused: bool,
     last_error: Option<String>,
     hotkey_ok: bool,
+    pause_hotkey_ok: bool,
     tick: u32,
+    debug: DebugReports,
+}
+
+/// What the reports to an open debug terminal need to remember.
+#[derive(Default)]
+struct DebugReports {
+    last: Option<link::Snapshot>,
+    /// Changed settings that are checked in this many seconds.
+    pending: Option<(Vec<String>, u32)>,
 }
 
 thread_local! {
@@ -154,13 +170,108 @@ fn register_hotkeys(hwnd: HWND, st: &mut State) {
     if !st.hotkey_ok {
         balloon(hwnd, "Hotkey not available", &format!("{} is invalid or already used by another program.", st.cfg.hotkey));
     }
+    st.pause_hotkey_ok = true;
     if st.cfg.pause_hotkey.is_empty() {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), ID_PAUSE_HOTKEY);
         }
     } else if !register_hotkey(hwnd, ID_PAUSE_HOTKEY, &st.cfg.pause_hotkey) {
+        st.pause_hotkey_ok = false;
         balloon(hwnd, "Pause hotkey not available", &format!("{} is invalid or already used by another program.", st.cfg.pause_hotkey));
     }
+}
+
+// ---- debug terminal -----------------------------------------------------------------------------
+
+/// The window the debug terminal sends its request to, if LuxReplay is running.
+pub fn recorder_window() -> Option<HWND> {
+    unsafe { FindWindowW(&instance_name("LuxReplayHidden"), PCWSTR::null()) }.ok().filter(|h| !h.is_invalid())
+}
+
+/// Ask the recorder to report to the debug terminal running in this process.
+pub fn request_reports(recorder: HWND) {
+    unsafe {
+        let _ = PostMessageW(Some(recorder), WM_DEBUG, WPARAM(std::process::id() as usize), LPARAM(0));
+    }
+}
+
+fn start_reports(hwnd: HWND, st: &mut State, terminal_pid: u32) {
+    if link::connect(terminal_pid).is_err() {
+        return; // closed again already, or it asked twice
+    }
+    st.debug = DebugReports::default();
+    link::send(link::Msg::Hello { version: env!("CARGO_PKG_VERSION").into(), pid: std::process::id() });
+    if let Some(p) = &st.pipeline {
+        link::send(link::Msg::Session { facts: p.facts() });
+    }
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_DEBUG, 1000, None);
+    }
+}
+
+/// Once a second while a debug terminal is open.
+fn report(hwnd: HWND, st: &mut State) {
+    if !crate::logger::live() {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_DEBUG);
+        }
+        st.debug = DebugReports::default();
+        return;
+    }
+    let now = link::Snapshot {
+        at_ms: crate::audio::now_hns() / 10_000,
+        paused: st.paused,
+        error: st.last_error.clone().filter(|_| st.pipeline.is_none()),
+        lost: link::lost(),
+        rec: st.pipeline.as_ref().map(|p| p.numbers()),
+    };
+    let rates = st.debug.last.as_ref().and_then(|old| link::Rates::between(old, &now));
+    link::send(link::Msg::Stats(now.clone()));
+    if let Some((_, wait)) = &mut st.debug.pending {
+        *wait = wait.saturating_sub(1);
+    }
+    if let Some((keys, _)) = st.debug.pending.take_if(|(_, wait)| *wait == 0) {
+        let state = checks::State {
+            paused: st.paused,
+            error: now.error.as_deref(),
+            recording: st.pipeline.as_ref().map(|p| &p.running).zip(now.rec.as_ref()),
+            rates,
+            hotkey_ok: st.hotkey_ok,
+            pause_hotkey_ok: st.pause_hotkey_ok,
+            cpu_priority: cpu_priority_in_force(),
+            gpu_priority: gpu_priority_in_force(),
+        };
+        link::send(link::Msg::Checked { checks: checks::check(&keys, &st.cfg, &state) });
+    }
+    st.debug.last = Some(now);
+}
+
+/// Tell an open debug terminal about changed settings, and check in a few seconds whether they work.
+fn report_changes(st: &mut State, new: &Config, restart: bool) {
+    let mut keys = checks::changed_keys(&st.cfg, new);
+    let how = if st.paused {
+        "Recording is paused, so this is used once you resume."
+    } else if restart {
+        "Recording restarts for this, and the replay buffer starts empty."
+    } else {
+        "No restart needed, the replay buffer is kept."
+    };
+    link::send(link::Msg::Changed { changes: checks::describe(&keys, &st.cfg, new), how: how.into() });
+    if let Some((earlier, _)) = st.debug.pending.take() {
+        keys.extend(earlier.into_iter().filter(|k| !keys.contains(k)).collect::<Vec<_>>());
+    }
+    st.debug.pending = Some((keys, 4));
+}
+
+fn cpu_priority_in_force() -> Option<CpuPriority> {
+    let class = unsafe { GetPriorityClass(GetCurrentProcess()) };
+    CpuPriority::ALL.into_iter().find(|p| cpu_class(*p).0 == class)
+}
+
+fn gpu_priority_in_force() -> Option<GpuPriority> {
+    let mut class = D3DKMT_SCHEDULINGPRIORITYCLASS::default();
+    let status = unsafe { D3DKMTGetProcessSchedulingPriorityClass(GetCurrentProcess(), &mut class) };
+    GpuPriority::ALL.into_iter().find(|p| status.0 >= 0 && gpu_class(*p) == class)
 }
 
 /// Pause or resume recording (tray menu or pause hotkey). The state is remembered across restarts.
@@ -206,6 +317,9 @@ fn start_pipeline(hwnd: HWND, st: &mut State) {
     match Pipeline::start(&st.cfg) {
         Ok(p) => {
             crate::log!("recording started: {}", p.summary);
+            if crate::logger::live() {
+                link::send(link::Msg::Session { facts: p.facts() });
+            }
             if let Some(w) = &p.warning {
                 balloon(hwnd, "LuxReplay", w);
             }
@@ -277,15 +391,19 @@ fn do_save(hwnd: HWND, st: &mut State) {
     }
 }
 
-/// Apply the recorder process CPU priority live.
-fn apply_priority(p: CpuPriority) {
-    let class = match p {
+fn cpu_class(p: CpuPriority) -> PROCESS_CREATION_FLAGS {
+    match p {
         CpuPriority::Idle => IDLE_PRIORITY_CLASS,
         CpuPriority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
         CpuPriority::Normal => NORMAL_PRIORITY_CLASS,
         CpuPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
         CpuPriority::High => HIGH_PRIORITY_CLASS,
-    };
+    }
+}
+
+/// Apply the recorder process CPU priority live.
+fn apply_priority(p: CpuPriority) {
+    let class = cpu_class(p);
     let set_result = unsafe { SetPriorityClass(GetCurrentProcess(), class) };
     let actual = unsafe { GetPriorityClass(GetCurrentProcess()) };
     let actual_name = match actual {
@@ -324,14 +442,18 @@ fn opt_out_of_power_throttling() {
     }
 }
 
-fn apply_gpu_priority(p: GpuPriority) {
-    let class: D3DKMT_SCHEDULINGPRIORITYCLASS = match p {
+fn gpu_class(p: GpuPriority) -> D3DKMT_SCHEDULINGPRIORITYCLASS {
+    match p {
         GpuPriority::Idle => D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE,
         GpuPriority::BelowNormal => D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL,
         GpuPriority::Normal => D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL,
         GpuPriority::AboveNormal => D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL,
         GpuPriority::High => D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH,
-    };
+    }
+}
+
+fn apply_gpu_priority(p: GpuPriority) {
+    let class = gpu_class(p);
     let status = unsafe {
         D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), class)
     };
@@ -377,29 +499,44 @@ fn reload_config(hwnd: HWND, st: &mut State) {
     if new == st.cfg {
         return;
     }
+    let restart = new.needs_restart(&st.cfg);
+    if crate::logger::live() {
+        report_changes(st, &new, restart);
+    }
     if new.cpu_priority != st.cfg.cpu_priority {
         apply_priority(new.cpu_priority);
     }
     if new.gpu_priority != st.cfg.gpu_priority {
         apply_gpu_priority(new.gpu_priority);
     }
-    let restart = new.needs_restart(&st.cfg);
     st.cfg = new;
+    let started = std::time::Instant::now();
     register_hotkeys(hwnd, st);
     if restart {
         st.last_error = None;
         stop_pipeline(st);
         start_pipeline(hwnd, st);
-    } else if let Some(p) = &st.pipeline {
+    } else if let Some(p) = &mut st.pipeline {
         p.set_limits(&st.cfg);
         p.set_mic_boost(st.cfg.mic_boost_percent);
     }
+    crate::log!("new settings applied in {} ms", started.elapsed().as_millis());
     tray_tip(hwnd, &idle_tip(st));
+}
+
+/// Names Windows knows this program by. Development aid: debug builds started with LUXREPLAY_INSTANCE
+/// set don't get in the way of an installed LuxReplay (set APPDATA too, for separate settings).
+pub fn instance_name(name: &str) -> HSTRING {
+    #[cfg(debug_assertions)]
+    if let Ok(instance) = std::env::var("LUXREPLAY_INSTANCE") {
+        return HSTRING::from(format!("{name}-{instance}"));
+    }
+    HSTRING::from(name)
 }
 
 /// Signalled when LuxReplay exits, so an open Settings window (a separate process) closes with it.
 pub fn quit_event() -> Option<HANDLE> {
-    unsafe { CreateEventW(None, true, false, w!("Local\\LuxReplayQuit")) }.ok()
+    unsafe { CreateEventW(None, true, false, &instance_name("Local\\LuxReplayQuit")) }.ok()
 }
 
 fn close_settings_windows() {
@@ -433,6 +570,11 @@ fn launch_settings() {
     }
 }
 
+/// A window of its own for the debug terminal; see src/debug.
+pub fn launch_debug_terminal() -> std::io::Result<()> {
+    std::process::Command::new(std::env::current_exe()?).arg("--debug").spawn().map(|_| ())
+}
+
 fn open_folder(dir: &str) {
     let _ = std::fs::create_dir_all(dir);
     let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
@@ -448,6 +590,7 @@ unsafe fn show_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("Settings..."));
     let _ = AppendMenuW(menu, MF_STRING, IDM_FOLDER, w!("Open clips folder"));
+    let _ = AppendMenuW(menu, MF_STRING, IDM_DEBUG, w!("Debug terminal..."));
     let _ = AppendMenuW(
         menu,
         if paused { MF_STRING | MF_CHECKED } else { MF_STRING },
@@ -495,6 +638,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         start_pipeline(hwnd, st);
                         tray_tip(hwnd, &idle_tip(st));
                     }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DEBUG => {
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    start_reports(hwnd, st, wp.0 as u32);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_DEBUG => {
+            STATE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    report(hwnd, st);
                 }
             });
             LRESULT(0)
@@ -548,6 +707,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }),
                 IDM_SETTINGS => launch_settings(),
+                IDM_DEBUG => {
+                    let _ = launch_debug_terminal();
+                }
                 IDM_FOLDER => STATE.with(|s| {
                     if let Some(st) = s.borrow().as_ref() {
                         open_folder(&st.cfg.save_dir);
@@ -598,7 +760,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub fn run(autostart: bool) {
     unsafe {
         // Only one recorder at a time.
-        let _mutex = CreateMutexW(None, true, w!("Local\\LuxReplaySingleInstance"));
+        let name = instance_name("Local\\LuxReplaySingleInstance");
+        let _mutex = CreateMutexW(None, true, &name);
         if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
             if !autostart {
                 launch_settings(); // starting it a second time by hand just opens the settings
@@ -608,7 +771,8 @@ pub fn run(autostart: bool) {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
 
         let hinst = GetModuleHandleW(None).unwrap();
-        let class = w!("LuxReplayHidden");
+        let class = instance_name("LuxReplayHidden");
+        let class = PCWSTR(class.as_ptr());
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: class, ..Default::default() };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(
@@ -643,6 +807,8 @@ pub fn run(autostart: bool) {
         let mut st = State {
             cfg_mtime: cfg_mtime(),
             hotkey_ok: true,
+            pause_hotkey_ok: true,
+            debug: DebugReports::default(),
             cfg,
             pipeline: None,
             paused: crate::config::load_paused(),

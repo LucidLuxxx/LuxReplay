@@ -19,6 +19,8 @@ mod audio;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
+mod debug;
+#[cfg(windows)]
 mod encoder;
 #[cfg(windows)]
 mod ffmpeg;
@@ -36,17 +38,25 @@ mod startup;
 
 #[cfg(windows)]
 fn main() {
+    // The debug terminal doesn't need FFmpeg, and is most useful when something is wrong.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--debug") {
+        return debug::terminal::run();
+    }
+    if let Some(i) = args.iter().position(|a| a == debug::terminal::SAVE_LATER) {
+        return debug::terminal::offer_to_save(args.get(i + 1));
+    }
     if let Err(e) = ffmpeg::load() {
         app::fatal(&e);
         return;
     }
-    if std::env::args().any(|a| a == "--settings") {
+    if args.iter().any(|a| a == "--settings") {
         settings::run();
     } else {
         logger::init(config::Config::load().debug_log);
         // --autostart is what the Task Scheduler entry passes: if LuxReplay is already running
         // (e.g. the PC was just unlocked) it should do nothing instead of opening Settings.
-        app::run(std::env::args().any(|a| a == "--autostart"));
+        app::run(args.iter().any(|a| a == "--autostart"));
     }
 }
 

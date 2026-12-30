@@ -3,6 +3,7 @@
 use crate::audio;
 use crate::capture::{self, Capture, FrameJob, SendCom, Stats, SPARE_SLOTS};
 use crate::config::Config;
+use crate::debug::link::{Fact, Rec};
 use crate::encoder::VideoEncoder;
 use crate::encopts::{AudioEncoder, EncoderSettings, RecordFormat};
 use crate::ffmpeg::CodecParams;
@@ -12,7 +13,7 @@ use crate::ring::{AudioRing, Packet, VideoRing, HNS};
 use bytes::Bytes;
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -123,6 +124,26 @@ pub struct Shared {
     pub mic_ok: AtomicBool,
     /// Microphone level in percent; read by the audio thread, changeable while recording.
     pub mic_boost_percent: AtomicU32,
+    /// Loudest sample since the last look (as f32 bits), only while a debug terminal is open.
+    pub desktop_peak: AtomicU32,
+    pub mic_peak: AtomicU32,
+}
+
+/// What a recording really runs with, for the checks of the debug terminal.
+#[derive(Clone, Debug)]
+pub struct Running {
+    /// The settings in force.
+    pub cfg: Config,
+    pub native: (u32, u32),
+    /// Size of the clips.
+    pub size: (u32, u32),
+    /// What the encoder accepted. A fallback may need more memory than the user's choice.
+    pub used: EncoderSettings,
+    pub encoder_name: String,
+    pub gpu: String,
+    /// The monitor was in HDR mode when recording started.
+    pub hdr: bool,
+    pub tone_mapped: bool,
 }
 
 pub struct SaveInfo {
@@ -143,12 +164,10 @@ pub struct Pipeline {
     encode_thread: Option<JoinHandle<()>>,
     audio_thread: Option<JoinHandle<()>>,
     pub summary: String,
-    /// The monitor was in HDR mode when recording started.
-    hdr: bool,
-    /// Size of the clips.
-    size: (u32, u32),
-    /// What the encoder really runs with: a fallback may need more memory than the user's choice.
-    used: EncoderSettings,
+    stats: Arc<Stats>,
+    /// Number of this recording, counting up with every (re)start.
+    run: u32,
+    pub running: Running,
     /// Something non-fatal the user should hear about (e.g. HDR conversion unavailable).
     pub warning: Option<String>,
 }
@@ -170,6 +189,7 @@ impl Pipeline {
         crate::log!("pipeline: {} (capturing {}x{})", summary, src.native.0, src.native.1);
 
         let used = encoder.settings.clone();
+        let encoder_name = encoder.name();
         let titles: &[Option<&str>] = if cfg.mic_on_own_track() { &[Some("Desktop"), Some("Microphone")] } else { &[None] };
         let shared = Arc::new(Shared {
             video: Mutex::new(VideoRing::new(cfg.replay_seconds, video_memory(cfg, (w, h), &used))),
@@ -191,6 +211,8 @@ impl Pipeline {
             mic_enabled: cfg.capture_audio && cfg.capture_mic,
             mic_ok: AtomicBool::new(false),
             mic_boost_percent: AtomicU32::new(cfg.mic_boost_percent),
+            desktop_peak: AtomicU32::new(0),
+            mic_peak: AtomicU32::new(0),
         });
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -208,6 +230,7 @@ impl Pipeline {
         let stats = Arc::new(Stats::default());
         let cap = Capture::start(&src, (w, h), cfg.fps, cfg.capture_cursor, tone, slots, tx, stats.clone())
             .map_err(|e| format!("could not start capture: {e}"))?;
+        let tone_mapped = tone.is_some() && cap.warning.is_none();
         let warning = encoder_warning.or_else(|| cap.warning.clone());
         let summary = match (&src.hdr, tone.is_some()) {
             (Some(h), true) => format!("{summary}, HDR->SDR (white {:.0} nits, peak {:.0})", h.sdr_white_nits, h.peak_nits),
@@ -230,18 +253,96 @@ impl Pipeline {
             encode_thread: Some(encode_thread),
             audio_thread,
             summary,
-            hdr: src.hdr.is_some(),
-            size: (w, h),
-            used,
+            stats,
+            run: RUNS.fetch_add(1, Ordering::Relaxed),
+            running: Running {
+                cfg: cfg.clone(),
+                native: src.native,
+                size: (w, h),
+                used,
+                encoder_name,
+                gpu: src.adapter_name.clone(),
+                hdr: src.hdr.is_some(),
+                tone_mapped,
+            },
             warning,
         })
     }
 
     pub fn hdr(&self) -> bool {
-        self.hdr
+        self.running.hdr
     }
 
-    pub fn set_mic_boost(&self, percent: u32) {
+    /// The numbers for the debug terminal. Costs nothing while nobody asks.
+    pub fn numbers(&self) -> Rec {
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let peak = |a: &AtomicU32| f32::from_bits(a.swap(0, Ordering::Relaxed));
+        let (s, sh) = (&self.stats, &self.shared);
+        let mut rec = Rec {
+            run: self.run,
+            fps: sh.fps,
+            hardware: self.running.used.encoder.is_hardware(),
+            arrived: get(&s.arrived),
+            kept: get(&s.kept),
+            dropped: get(&s.dropped_busy),
+            superseded: get(&s.superseded),
+            repeated: get(&s.duplicated),
+            skipped: get(&s.skipped),
+            encoded: get(&s.encoded),
+            encoded_bytes: get(&s.encoded_bytes),
+            encode_us: get(&s.encode_us),
+            encode_max_us: s.encode_max_us.swap(0, Ordering::Relaxed),
+            audio_bytes: sh.audio.iter().map(|t| t.ring.lock().unwrap().bytes() as u64).sum(),
+            replay_secs: self.running.cfg.replay_seconds,
+            audio: sh.audio_enabled,
+            audio_ok: sh.audio_ok.load(Ordering::Relaxed),
+            mic: sh.mic_enabled,
+            mic_ok: sh.mic_ok.load(Ordering::Relaxed),
+            desktop_peak: peak(&sh.desktop_peak),
+            mic_peak: peak(&sh.mic_peak),
+            ..Rec::default()
+        };
+        let ring = sh.video.lock().unwrap();
+        rec.video_bytes = ring.bytes() as u64;
+        rec.video_limit = ring.max_bytes() as u64;
+        rec.buffered_secs = ring.seconds();
+        rec.delay_ms = ring.newest_pts().map_or(0, |p| (audio::now_hns() - p) / 10_000);
+        rec
+    }
+
+    /// A description of this recording for the debug terminal.
+    pub fn facts(&self) -> Vec<Fact> {
+        let (r, sh) = (&self.running, &self.shared);
+        let options = r.used.options(sh.fps).unwrap_or_default();
+        let options: Vec<String> = options.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let hdr = match (r.hdr, r.tone_mapped) {
+            (true, true) => "monitor in HDR mode, converted to SDR",
+            (true, false) => "monitor in HDR mode, not converted",
+            _ => "monitor in SDR mode",
+        };
+        let sound = if sh.audio_enabled {
+            let sources = if sh.mic_enabled { "desktop and microphone" } else { "desktop" };
+            let rate = if sh.audio_encoder.has_bitrate() { format!(" at {} Kbps", sh.audio_kbps) } else { String::new() };
+            format!("{sources}, {}{rate}, {} track(s)", sh.audio_encoder.label(), sh.audio.len())
+        } else {
+            "off".to_string()
+        };
+        [
+            ("Graphics card", r.gpu.clone()),
+            ("Picture", format!("{}x{} captured, {}x{} recorded at {} fps, {hdr}", r.native.0, r.native.1, r.size.0, r.size.1, sh.fps)),
+            ("Encoder", format!("{} ({})", r.encoder_name, r.used.encoder.ffmpeg_name())),
+            ("Rate control", r.used.rate_control.label().to_string()),
+            ("Encoder options", options.join(" ")),
+            ("Sound", sound),
+            ("Memory for video", format!("up to {} MB", sh.video.lock().unwrap().max_bytes() / 1_048_576)),
+        ]
+        .into_iter()
+        .map(|(name, value)| Fact { name: name.into(), value })
+        .collect()
+    }
+
+    pub fn set_mic_boost(&mut self, percent: u32) {
+        self.running.cfg.mic_boost_percent = percent;
         self.shared.mic_boost_percent.store(percent, Ordering::Relaxed);
     }
 
@@ -250,8 +351,9 @@ impl Pipeline {
         self.shared.failure.lock().unwrap().clone()
     }
 
-    pub fn set_limits(&self, cfg: &Config) {
-        self.shared.video.lock().unwrap().set_limits(cfg.replay_seconds, video_memory(cfg, self.size, &self.used));
+    pub fn set_limits(&mut self, cfg: &Config) {
+        self.running.cfg.replay_seconds = cfg.replay_seconds;
+        self.shared.video.lock().unwrap().set_limits(cfg.replay_seconds, video_memory(cfg, self.running.size, &self.running.used));
         for track in &self.shared.audio {
             track.ring.lock().unwrap().set_window(cfg.replay_seconds);
         }
@@ -321,6 +423,8 @@ impl Pipeline {
         }
     }
 }
+
+static RUNS: AtomicU32 = AtomicU32::new(1);
 
 fn video_memory(cfg: &Config, size: (u32, u32), used: &EncoderSettings) -> usize {
     let mut cfg = cfg.clone();
@@ -436,11 +540,17 @@ fn encode_loop(
                     last_frame.as_ref().unwrap()
                 }
             };
+            // Reading the clock and counting is only worth it while a debug terminal is open.
+            let live = crate::logger::live();
+            let started = live.then(Instant::now);
             let result = enc.feed(&job.slot, pacer.index(), |p| {
                 if frames_out == 0 {
                     crate::log!("encoder produced its first frame ({} bytes, keyframe={})", p.data.len(), p.key);
                 }
                 frames_out += 1;
+                if live {
+                    stats.encoded_bytes.fetch_add(p.data.len() as u64, Ordering::Relaxed);
+                }
                 shared.video.lock().unwrap().push(Packet {
                     pts: pacer.time_of(p.pts),
                     dts: pacer.time_of(p.dts),
@@ -453,6 +563,13 @@ fn encode_loop(
                 fail("encoding stopped", e);
                 break 'run;
             }
+            if let Some(t) = started {
+                let us = t.elapsed().as_micros() as u64;
+                stats.encode_us.fetch_add(us, Ordering::Relaxed);
+                stats.encode_max_us.fetch_max(us, Ordering::Relaxed);
+                stats.encoded.store(frames_out, Ordering::Relaxed);
+                stats.skipped.store(pacer.skipped, Ordering::Relaxed);
+            }
             if job.pts == last_fed_src {
                 stats.duplicated.fetch_add(1, Ordering::Relaxed);
             }
@@ -460,7 +577,7 @@ fn encode_loop(
             pacer.advance();
         }
 
-        if crate::logger::enabled() && stats_at.elapsed() >= Duration::from_secs(10) {
+        if crate::logger::to_file() && stats_at.elapsed() >= Duration::from_secs(10) {
             let now_stats = [
                 stats.arrived.load(Ordering::Relaxed),
                 stats.kept.load(Ordering::Relaxed),

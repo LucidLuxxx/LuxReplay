@@ -284,7 +284,8 @@ pub fn resolve_monitor(index: u32, count: usize, primary: usize) -> usize {
 
 fn default_save_dir() -> String {
     const FOLDER: &str = "LuxReplay-Clips";
-    if let Some(videos) = videos_folder() {
+    #[cfg(windows)]
+    if let Some(videos) = known_folder(&windows::Win32::UI::Shell::FOLDERID_Videos) {
         return format!("{}\\{FOLDER}", videos.trim_end_matches('\\'));
     }
     match std::env::var("USERPROFILE") {
@@ -293,22 +294,17 @@ fn default_save_dir() -> String {
     }
 }
 
-/// The user's Videos folder, wherever it is: OneDrive or the user may have moved it.
+/// The user's Videos (or Documents, ...) folder, wherever it is: OneDrive or the user may have moved it.
 #[cfg(windows)]
-fn videos_folder() -> Option<String> {
+pub fn known_folder(id: &windows::core::GUID) -> Option<String> {
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
     unsafe {
-        let p = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None).ok()?;
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
         let path = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         path.filter(|p| !p.is_empty())
     }
-}
-
-#[cfg(not(windows))]
-fn videos_folder() -> Option<String> {
-    None
 }
 
 pub fn config_dir() -> PathBuf {
