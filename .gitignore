@@ -15,3 +15,6 @@ dist/
 
 # FFmpeg libraries (downloaded by tools/get-ffmpeg.ps1)
 third_party/
+
+# local folders used for development
+docs/reports/
