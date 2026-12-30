@@ -8,10 +8,12 @@
 - **Full encoder settings** like in OBS, replacing the Low to Ultra quality presets: rate control, keyframe interval, preset, tuning, multipass, profile, look-ahead, adaptive quantization, B-frames and custom options.
 - **Choosing an encoder fills in its recommended settings**, for example the High profile for H.264 and Main for HEVC.
 - **Defaults chosen for quality and compatibility:** NVIDIA cards aim for a constant quality with a 60 Mbps ceiling, so busy scenes no longer fill the memory, and sound is AAC, which plays everywhere.
-- The **Defaults** button keeps your hotkeys, save folder, file name prefix and monitor.
+- The **Defaults** button resets only the page you are on.
+- **Automatic memory limit:** LuxReplay works out how much memory your replay needs and adjusts it when you change the length or quality. You can still set it yourself.
+- **Tips:** when you change a setting, a small pop-up explains it, says what else it affects and offers suggestions you can apply with one click. Switch them off on the General page.
 - **Seven audio encoders** and audio bitrates from 64 to 320 Kbps.
 - **Settings only shows what works on your PC:** encoders are tried out first, and frame rates and resolutions follow your monitor. If an encoder stops working, LuxReplay switches to one that does and tells you.
-- New memory limit and file name prefix settings.
+- New file name prefix setting.
 - Clips now end at the moment you press the hotkey.
 - The download is larger because it includes the FFmpeg libraries.
 

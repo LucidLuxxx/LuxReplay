@@ -157,7 +157,10 @@ pub struct Config {
     pub b_frames: u32,
     /// Extra `name=value` options for the encoder, separated by spaces.
     pub custom_encoder_options: String,
-    /// RAM the replay buffer may use. The oldest footage is dropped when it is full.
+    /// Work out the memory limit from the other settings and this PC's RAM (see `memory_plan`).
+    pub auto_memory: bool,
+    /// RAM the replay buffer may use when `auto_memory` is off. The oldest footage is dropped when
+    /// it is full.
     pub max_memory_mb: u32,
     /// Start of every file name, before the date and time.
     pub file_prefix: String,
@@ -192,7 +195,23 @@ pub struct Config {
     /// GPU scheduling priority: idle, below_normal, normal (default), above_normal, or high.
     /// Needs a capture restart.
     pub gpu_priority: GpuPriority,
+    /// Settings explains a change and suggests what goes well with it.
+    pub show_tips: bool,
 }
+
+/// How much RAM the replay buffer needs with the current settings, and what it gets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MemoryPlan {
+    /// Enough for the whole replay length, even when a lot moves.
+    pub needed_mb: u64,
+    /// The limit in force: automatic or the user's own.
+    pub limit_mb: u32,
+    /// Seconds of busy footage that fit into the limit, at most the replay length.
+    pub covers_secs: u32,
+}
+
+/// `max_memory_mb` of new installations, also from before the automatic limit existed.
+const DEFAULT_MEMORY_MB: u32 = 2048;
 
 pub const MIN_SECONDS: u32 = 5;
 pub const MAX_SECONDS: u32 = 300;
@@ -225,7 +244,8 @@ impl Default for Config {
             adaptive_quantization: e.adaptive_quantization,
             b_frames: e.b_frames,
             custom_encoder_options: e.custom,
-            max_memory_mb: 2048,
+            auto_memory: true,
+            max_memory_mb: DEFAULT_MEMORY_MB,
             file_prefix: "LuxReplay".to_string(),
             replay_seconds: 60,
             hotkey: "Ctrl+Shift+F10".to_string(),
@@ -242,6 +262,7 @@ impl Default for Config {
             mic_boost_percent: 100,
             cpu_priority: CpuPriority::Normal,
             gpu_priority: GpuPriority::Normal,
+            show_tips: true,
         }
     }
 }
@@ -338,6 +359,7 @@ impl Config {
             .and_then(|t| t.parse::<toml::Table>().ok())
             .unwrap_or_default();
         let mut problems = Vec::new();
+        let has_auto_memory = user.contains_key("auto_memory");
         for (key, value) in user {
             if RETIRED_KEYS.contains(&key.as_str()) {
                 continue; // written by an older version, not a mistake
@@ -354,7 +376,10 @@ impl Config {
                 problems.push(format!("`{key}` has an invalid value"));
             }
         }
-        let cfg = toml::Value::Table(merged).try_into::<Config>().unwrap_or_default();
+        let mut cfg = toml::Value::Table(merged).try_into::<Config>().unwrap_or_default();
+        if !has_auto_memory && cfg.max_memory_mb != DEFAULT_MEMORY_MB {
+            cfg.auto_memory = false; // a limit chosen in an older version stays in force
+        }
         (cfg, problems)
     }
 
@@ -464,9 +489,29 @@ impl Config {
     }
 
     /// RAM left for video once the audio has its share.
-    pub fn video_memory_bytes(&self) -> usize {
+    pub fn video_memory_bytes(&self, limit_mb: u32) -> usize {
         let audio = self.audio_bps() * (self.replay_seconds + self.max_gop_secs()) as u64 / 8;
-        (self.max_memory_mb as u64 * 1_048_576).saturating_sub(audio).max(64 * 1_048_576) as usize
+        (limit_mb as u64 * 1_048_576).saturating_sub(audio).max(64 * 1_048_576) as usize
+    }
+
+    /// `size` is the size of the clips, `ram_mb` the memory this PC has (0 = unknown). The automatic
+    /// limit is what the settings need, but never more than a quarter of the PC's memory.
+    pub fn memory_plan(&self, size: (u32, u32), ram_mb: u32) -> MemoryPlan {
+        let video = self.encoder_settings().busy_bps(size.0, size.1, self.fps).max(1);
+        let gop = self.max_gop_secs();
+        let bytes = (video + self.audio_bps()) * (self.replay_seconds + gop) as u64 / 8;
+        // 10 % spare, in steps of 64 MB
+        let needed_mb = (bytes * 11 / 10).div_ceil(64 * 1_048_576) * 64;
+        let needed_mb = needed_mb.max(MIN_MEMORY_MB as u64);
+        let limit_mb = if self.auto_memory {
+            let cap = if ram_mb == 0 { 4096 } else { (ram_mb / 4).clamp(MIN_MEMORY_MB, MAX_MEMORY_MB) };
+            needed_mb.min(cap as u64) as u32
+        } else {
+            self.max_memory_mb
+        };
+        let fits = self.video_memory_bytes(limit_mb) as u64 * 8 / video;
+        let covers_secs = fits.saturating_sub(gop as u64).clamp(1, self.replay_seconds.max(1) as u64) as u32;
+        MemoryPlan { needed_mb, limit_mb, covers_secs }
     }
 
     /// Longest possible distance between two keyframes, in whole seconds, rounded up.
@@ -634,8 +679,53 @@ mod tests {
         c.rate_control = RateControl::Cbr;
         c.bitrate_kbps = 40_000;
         assert_eq!(c.est_clip_mb(), Some(301)); // 60 s of 40 Mbps + 0.2 Mbps audio
-        c.max_memory_mb = MIN_MEMORY_MB;
-        assert!(c.video_memory_bytes() >= 64 * 1_048_576);
+        assert!(c.video_memory_bytes(MIN_MEMORY_MB) >= 64 * 1_048_576);
+    }
+
+    #[test]
+    fn the_automatic_memory_limit_follows_the_settings_and_the_pc() {
+        let qhd = (2560, 1440);
+        let mut c = Config::default();
+        let one_minute = c.memory_plan(qhd, 32_768);
+        assert_eq!((one_minute.limit_mb as u64, one_minute.covers_secs), (one_minute.needed_mb, 60));
+        assert!((450..800).contains(&one_minute.limit_mb), "{one_minute:?}"); // 60 s at up to 60 Mbps
+        c.replay_seconds = 300;
+        let five = c.memory_plan(qhd, 32_768);
+        assert!(five.limit_mb > one_minute.limit_mb * 4 && five.covers_secs == 300, "{five:?}");
+        // a small PC keeps three quarters of its memory for the game
+        let small = c.memory_plan(qhd, 8192);
+        assert_eq!(small.limit_mb, 2048);
+        assert!(small.needed_mb > 2048 && small.covers_secs < 300, "{small:?}");
+        // the user's own limit is left alone
+        c.auto_memory = false;
+        c.max_memory_mb = 512;
+        let own = c.memory_plan(qhd, 32_768);
+        assert_eq!(own.limit_mb, 512);
+        assert!(own.covers_secs < 90, "{own:?}");
+    }
+
+    #[test]
+    fn whenever_the_automatic_limit_is_not_capped_it_covers_the_replay_length() {
+        for encoder in VideoEncoderKind::ALL {
+            for &rate_control in encoder.rate_controls() {
+                for replay_seconds in [5, 60, 300] {
+                    for audio_encoder in [AudioEncoder::Aac, AudioEncoder::PcmF32] {
+                        let mut c = Config { replay_seconds, audio_encoder, ..Config::default() };
+                        c.set_encoder_settings(EncoderSettings { rate_control, ..EncoderSettings::defaults(encoder) });
+                        let p = c.memory_plan((3840, 2160), 65_536);
+                        assert!(p.covers_secs == replay_seconds || (p.limit_mb as u64) < p.needed_mb, "{encoder:?} {rate_control:?}: {p:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_memory_limit_from_an_older_version_is_kept() {
+        assert!(Config::parse_lenient("max_memory_mb = 2048\n").0.auto_memory); // never touched
+        let (own, problems) = Config::parse_lenient("max_memory_mb = 6000\n");
+        assert!(!own.auto_memory && own.max_memory_mb == 6000 && problems.is_empty());
+        assert!(Config::parse_lenient("auto_memory = true\nmax_memory_mb = 6000\n").0.auto_memory);
     }
 
     #[test]

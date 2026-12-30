@@ -4,7 +4,7 @@ use crate::audio;
 use crate::capture::{self, Capture, FrameJob, SendCom, Stats, SPARE_SLOTS};
 use crate::config::Config;
 use crate::encoder::VideoEncoder;
-use crate::encopts::{AudioEncoder, RecordFormat};
+use crate::encopts::{AudioEncoder, EncoderSettings, RecordFormat};
 use crate::ffmpeg::CodecParams;
 use crate::mux;
 use crate::pacer::Pacer;
@@ -136,6 +136,10 @@ pub struct Pipeline {
     pub summary: String,
     /// The monitor was in HDR mode when recording started.
     hdr: bool,
+    /// Size of the clips.
+    size: (u32, u32),
+    /// What the encoder really runs with: a fallback may need more memory than the user's choice.
+    used: EncoderSettings,
     /// Something non-fatal the user should hear about (e.g. HDR conversion unavailable).
     pub warning: Option<String>,
 }
@@ -156,8 +160,9 @@ impl Pipeline {
         );
         crate::log!("pipeline: {} (capturing {}x{})", summary, src.native.0, src.native.1);
 
+        let used = encoder.settings.clone();
         let shared = Arc::new(Shared {
-            video: Mutex::new(VideoRing::new(cfg.replay_seconds, cfg.video_memory_bytes())),
+            video: Mutex::new(VideoRing::new(cfg.replay_seconds, video_memory(cfg, (w, h), &used))),
             audio: Mutex::new(AudioRing::new(cfg.replay_seconds, cfg.max_gop_secs())),
             video_params: encoder.params.clone(),
             audio_params: Mutex::new(None),
@@ -210,6 +215,8 @@ impl Pipeline {
             audio_thread,
             summary,
             hdr: src.hdr.is_some(),
+            size: (w, h),
+            used,
             warning,
         })
     }
@@ -228,7 +235,7 @@ impl Pipeline {
     }
 
     pub fn set_limits(&self, cfg: &Config) {
-        self.shared.video.lock().unwrap().set_limits(cfg.replay_seconds, cfg.video_memory_bytes());
+        self.shared.video.lock().unwrap().set_limits(cfg.replay_seconds, video_memory(cfg, self.size, &self.used));
         self.shared.audio.lock().unwrap().set_window(cfg.replay_seconds);
     }
 
@@ -290,6 +297,14 @@ impl Pipeline {
             let _ = t.join();
         }
     }
+}
+
+fn video_memory(cfg: &Config, size: (u32, u32), used: &EncoderSettings) -> usize {
+    let mut cfg = cfg.clone();
+    cfg.set_encoder_settings(used.clone());
+    let plan = cfg.memory_plan(size, crate::system::ram_mb());
+    crate::log!("memory limit: {} MB ({} MB needed)", plan.limit_mb, plan.needed_mb);
+    cfg.video_memory_bytes(plan.limit_mb)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -194,6 +194,34 @@ pub enum VideoCodec {
     Av1,
 }
 
+impl VideoCodec {
+    /// File size for the same quality, compared to H.264.
+    fn relative_size(self) -> f64 {
+        match self {
+            VideoCodec::H264 => 1.0,
+            VideoCodec::Hevc => 0.7,
+            VideoCodec::Av1 => 0.6,
+        }
+    }
+}
+
+/// Pixels per second; frames beyond 60 fps differ little from each other and count half.
+fn pixel_rate(w: u32, h: u32, fps: u32) -> f64 {
+    let fps = fps.min(60) as f64 + fps.saturating_sub(60) as f64 / 2.0;
+    w as f64 * h as f64 * fps
+}
+
+/// A bitrate at which games look good in this picture size.
+pub fn suggested_bitrate_kbps(codec: VideoCodec, w: u32, h: u32, fps: u32) -> u32 {
+    let kbps = pixel_rate(w, h, fps) * 0.2 * codec.relative_size() / 1000.0;
+    ((kbps / 1000.0).round() as u32 * 1000).clamp(3000, MAX_BITRATE)
+}
+
+/// The same as a ceiling, with room for busy scenes.
+pub fn suggested_max_bitrate_kbps(codec: VideoCodec, w: u32, h: u32, fps: u32) -> u32 {
+    (suggested_bitrate_kbps(codec, w, h, fps) * 3 / 2).div_ceil(5000) * 5000
+}
+
 /// Encoders that share the same set of settings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Family {
@@ -634,6 +662,32 @@ impl EncoderSettings {
             return 4;
         }
         n
+    }
+
+    /// Bits per second to expect while a lot moves; decides how much memory a replay needs. With
+    /// quality-based rate control this is an estimate on the high side.
+    pub fn busy_bps(&self, w: u32, h: u32, fps: u32) -> u64 {
+        let f = fields(self.encoder, self.rate_control);
+        let kbps = |v: u32| v as u64 * 1000;
+        match self.rate_control {
+            RateControl::Cbr => return kbps(self.bitrate_kbps),
+            // Can go over its target for a while, but not for minutes.
+            RateControl::Vbr => {
+                let above = kbps(self.bitrate_kbps) * 3 / 2;
+                return if f.max_bitrate { above.min(kbps(self.max_bitrate_kbps.max(self.bitrate_kbps))) } else { above };
+            }
+            _ if f.max_bitrate => return kbps(self.max_bitrate_kbps),
+            _ => {}
+        }
+        let bits_per_pixel = if self.rate_control == RateControl::Lossless {
+            6.0
+        } else {
+            let q = if f.cqp { self.cqp } else { self.target_quality } as f64;
+            let q = q * 51.0 / self.encoder.max_qp() as f64;
+            // Six steps of quality double the size.
+            (0.45 * ((22.0 - q) / 6.0).exp2() * self.encoder.codec().relative_size()).min(6.0)
+        };
+        (pixel_rate(w, h, fps) * bits_per_pixel) as u64
     }
 
     pub fn gop_frames(&self, fps: u32) -> u32 {

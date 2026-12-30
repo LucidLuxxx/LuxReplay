@@ -2,6 +2,7 @@
 //! in its own process, closed = fully gone. It follows Windows' light/dark setting and only offers
 //! what works on this PC (see system.rs).
 
+use crate::advice::{self, Pc, Topic};
 use crate::app;
 use crate::capture::{monitor_entries, MonitorEntry};
 use crate::config::*;
@@ -25,7 +26,7 @@ pub fn run() {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
-            .with_inner_size([820.0, 640.0])
+            .with_inner_size([820.0, 740.0])
             .with_min_inner_size([640.0, 480.0])
             .with_icon(egui::IconData { rgba: ICON.to_vec(), width: 64, height: 64 }),
         ..Default::default()
@@ -96,6 +97,47 @@ impl Page {
     }
 }
 
+/// Put the settings shown on one page back to their defaults and leave all others alone.
+/// ("Start with Windows" isn't part of the config; see `Settings::defaults`.)
+fn reset_page(cfg: &mut Config, page: Page, best_encoder: VideoEncoderKind) {
+    let d = Config::default();
+    match page {
+        Page::Replay => {
+            cfg.replay_seconds = d.replay_seconds;
+            cfg.auto_memory = d.auto_memory;
+            cfg.max_memory_mb = d.max_memory_mb;
+            cfg.monitor = d.monitor;
+            cfg.resolution = d.resolution;
+            cfg.fps = d.fps;
+            cfg.capture_cursor = d.capture_cursor;
+            cfg.hdr_to_sdr = d.hdr_to_sdr;
+        }
+        Page::Recording => {
+            cfg.record_format = d.record_format;
+            cfg.save_dir = d.save_dir;
+            cfg.file_prefix = d.file_prefix;
+            cfg.set_encoder_settings(EncoderSettings::defaults(best_encoder));
+        }
+        Page::Audio => {
+            cfg.capture_audio = d.capture_audio;
+            cfg.capture_mic = d.capture_mic;
+            cfg.mic_boost_percent = d.mic_boost_percent;
+            cfg.audio_encoder = d.audio_encoder;
+            cfg.audio_bitrate_kbps = d.audio_bitrate_kbps;
+        }
+        Page::Hotkeys => {
+            cfg.hotkey = d.hotkey;
+            cfg.pause_hotkey = d.pause_hotkey;
+        }
+        Page::General => {
+            cfg.notify_sound = d.notify_sound;
+            cfg.show_tips = d.show_tips;
+            cfg.cpu_priority = d.cpu_priority;
+            cfg.gpu_priority = d.gpu_priority;
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HotkeyTarget {
     Save,
@@ -117,6 +159,8 @@ struct Settings {
     /// Something was changed for the user because this PC or the file format required it.
     note: String,
     status: String,
+    /// The setting the open tip is about.
+    tip: Option<Topic>,
     /// Problems found in config.toml when the window opened (bad values, typos), if any.
     config_problems: Vec<String>,
     /// "Start with Windows" lives in Task Scheduler, not in config.toml.
@@ -164,6 +208,7 @@ impl Settings {
             probe: Some(rx),
             note: String::new(),
             status: String::new(),
+            tip: None,
             config_problems,
             autostart: st.enabled,
             autostart_saved: st.enabled,
@@ -224,24 +269,87 @@ impl Settings {
     }
 
     fn defaults(&mut self) {
-        // Recording settings only: nobody wants their hotkeys or folder back at square one.
-        let old = self.cfg.clone();
-        self.cfg = Config {
-            hotkey: old.hotkey,
-            pause_hotkey: old.pause_hotkey,
-            save_dir: old.save_dir,
-            file_prefix: old.file_prefix,
-            monitor: old.monitor,
-            ..Config::default()
-        };
-        if !self.encoders.is_empty() {
-            let vendor = self.monitor().map_or(0, |m| m.gpu_vendor);
-            let best = system::best_encoder(vendor, |k| self.encoders.iter().any(|c| c.kind == k));
-            self.cfg.set_encoder_settings(EncoderSettings::defaults(best));
+        let best = self.best_encoder();
+        reset_page(&mut self.cfg, self.page, best);
+        if self.page == Page::General {
+            self.autostart = false;
         }
+        self.capturing_hotkey = None;
+        self.hotkey_msg.clear();
+        self.tip = None;
         self.refit();
         self.note.clear();
-        self.status = "Recommended settings for this PC are filled in; hotkeys, folder and monitor stay. Press Apply to use them.".into();
+        self.status = if self.dirty() {
+            format!("The {} page is back to its defaults; the other pages are unchanged. Press Apply to use them.", self.page.title())
+        } else {
+            format!("The {} page already uses the defaults.", self.page.title())
+        };
+    }
+
+    /// The encoder recommended for this PC; the current one while that isn't known.
+    fn best_encoder(&self) -> VideoEncoderKind {
+        if self.encoders.is_empty() {
+            return self.cfg.video_encoder;
+        }
+        let vendor = self.monitor().map_or(0, |m| m.gpu_vendor);
+        system::best_encoder(vendor, |k| self.encoders.iter().any(|c| c.kind == k))
+    }
+
+    fn native_size(&self) -> (u32, u32) {
+        self.monitor().map_or((1920, 1080), |m| (m.width, m.height))
+    }
+
+    fn memory_plan(&self) -> MemoryPlan {
+        let (w, h) = self.native_size();
+        self.cfg.memory_plan(self.cfg.output_size(w, h), system::ram_mb())
+    }
+
+    /// The pop-up that explains the last change. It sits below the page instead of on top of it, so it
+    /// never hides the setting being changed.
+    fn show_tip(&mut self, ui: &mut egui::Ui) {
+        let Some(topic) = self.tip.filter(|_| self.cfg.show_tips) else { return };
+        let pc = Pc {
+            native: self.native_size(),
+            ram_mb: system::ram_mb(),
+            encoders: self.encoders.iter().map(|c| c.kind).collect(),
+            best_encoder: self.best_encoder(),
+        };
+        let Some(tip) = advice::tip(topic, &self.cfg, &pc) else { return };
+        let mut pick = None;
+        let (mut close, mut never) = (false, false);
+        let frame = egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin { left: 20, right: 20, top: 8, bottom: 10 });
+        egui::Panel::bottom("tip").resizable(false).show_separator_line(false).frame(frame).show(ui, |ui| {
+            let accent = if tip.warning { warn_color(ui) } else { ui.visuals().selection.bg_fill };
+            egui::Frame::popup(ui.style()).shadow(egui::Shadow::NONE).inner_margin(Margin::same(12)).stroke(Stroke::new(1.5, accent)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let title = RichText::new(tip.title).strong();
+                ui.label(if tip.warning { title.color(accent) } else { title });
+                for t in &tip.text {
+                    ui.add(egui::Label::new(t).wrap());
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for fix in tip.fixes {
+                        if ui.button(fix.label).clicked() {
+                            pick = Some(fix.cfg);
+                        }
+                    }
+                    close = ui.button("Got it").clicked();
+                    never = ui.add(egui::Button::new(RichText::new("Don't show tips").weak()).frame(false)).clicked();
+                });
+            });
+        });
+        if let Some(cfg) = pick {
+            self.cfg = cfg;
+            self.refit(); // the tip stays and shows whether everything fits now
+        }
+        if close || never {
+            self.tip = None;
+        }
+        if never {
+            self.cfg.show_tips = false;
+            self.status = "Tips are off. You can switch them on again on the General page. Press Apply to keep this.".into();
+        }
     }
 
     fn capture_hotkey(&mut self, ctx: &egui::Context) {
@@ -299,16 +407,32 @@ impl Settings {
                 }
                 ui.monospace(crate::util::fmt_mmss(self.cfg.replay_seconds));
             });
-            row(ui, "Memory limit", "RAM the buffer may use. When it is full the oldest footage goes first,\nso a clip can be shorter than the replay length.", |ui| {
-                ui.add(egui::DragValue::new(&mut self.cfg.max_memory_mb).range(MIN_MEMORY_MB..=MAX_MEMORY_MB).speed(16).suffix(" MB"));
+            row(ui, "Memory limit", "The replay is kept in RAM until you save it. This is the most it may use.\nWhen it is full the oldest footage goes first, so a clip can be shorter than the replay length.", |ui| {
+                let limit = self.memory_plan().limit_mb;
+                if ui.checkbox(&mut self.cfg.auto_memory, "Automatic (recommended)").changed() && !self.cfg.auto_memory {
+                    self.cfg.max_memory_mb = limit; // start from a value that works
+                }
+                if self.cfg.auto_memory {
+                    ui.weak(format!("up to {limit} MB"));
+                } else {
+                    ui.add(egui::DragValue::new(&mut self.cfg.max_memory_mb).range(MIN_MEMORY_MB..=MAX_MEMORY_MB).speed(16).suffix(" MB"));
+                }
             });
-            let (w, h) = self.monitor().map_or((1920, 1080), |m| (m.width, m.height));
+            let (w, h) = self.native_size();
             let (w, h) = self.cfg.output_size(w, h);
             let len = crate::util::fmt_mmss(self.cfg.replay_seconds);
+            let plan = self.memory_plan();
+            if plan.covers_secs < self.cfg.replay_seconds {
+                let covers = crate::util::fmt_mmss(plan.covers_secs);
+                let help = if !self.cfg.auto_memory && plan.needed_mb <= MAX_MEMORY_MB as u64 {
+                    format!("Set at least {} MB or choose Automatic.", plan.needed_mb)
+                } else {
+                    "Choose a shorter length, a lower resolution or a lower quality.".to_string()
+                };
+                let text = format!("In busy scenes only about {covers} of the {len} fit into {} MB. {help}", plan.limit_mb);
+                ui.add(egui::Label::new(RichText::new(text).small().color(warn_color(ui))).wrap());
+            }
             hint(ui, &match self.cfg.est_clip_mb() {
-                Some(mb) if mb > self.cfg.max_memory_mb as u64 => {
-                    format!("{w}x{h}: a {len} clip needs about {mb} MB, more than the memory limit. Clips will be shorter.")
-                }
                 Some(mb) => format!("{w}x{h}: a {len} clip is roughly {mb} MB, in RAM and on disk."),
                 None if self.cfg.rate_control == RateControl::Cqvbr && crate::encopts::fields(self.cfg.video_encoder, self.cfg.rate_control).max_bitrate => {
                     let mb = (self.cfg.max_bitrate_kbps as u64 * 1000 + self.cfg.audio_bps()) * self.cfg.replay_seconds as u64 / 8_000_000;
@@ -544,6 +668,9 @@ impl Settings {
             }
             row(ui, "Feedback", "", |ui| {
                 ui.checkbox(&mut self.cfg.notify_sound, "Beep when a clip is saved or recording is paused");
+            });
+            row(ui, "Tips", "", |ui| {
+                ui.checkbox(&mut self.cfg.show_tips, "Explain settings when I change them");
             });
             row(ui, "Appearance", "", |ui| {
                 ui.weak("Follows the Windows light / dark setting");
@@ -783,6 +910,7 @@ impl eframe::App for Settings {
                 if ui.add(button).clicked() {
                     self.page = p;
                     self.capturing_hotkey = None;
+                    self.tip = None;
                 }
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -803,7 +931,10 @@ impl eframe::App for Settings {
                 ui.add(egui::Label::new(RichText::new(&self.status).weak()).wrap());
             }
             ui.horizontal(|ui| {
-                if ui.button("Defaults").clicked() {
+                // The recommended encoder is only known once this PC has been checked.
+                let ready = self.page != Page::Recording || self.probe.is_none();
+                let tip = format!("Resets the settings on the {} page. Nothing is saved until you press Apply.", self.page.title());
+                if ui.add_enabled(ready, egui::Button::new("Defaults")).on_hover_text(tip).clicked() {
                     self.defaults();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -823,6 +954,9 @@ impl eframe::App for Settings {
             });
         });
 
+        self.show_tip(ui);
+
+        let before = self.cfg.clone();
         egui::CentralPanel::default().frame(frame(20, 18)).show(ui, |ui| {
             ui.heading(self.page.title());
             ui.label(RichText::new(self.page.subtitle()).weak());
@@ -838,5 +972,86 @@ impl eframe::App for Settings {
                 });
             });
         });
+        if let Some(topic) = advice::changed(&before, &self.cfg) {
+            self.tip = Some(topic);
+            ui.ctx().request_repaint(); // the tip is drawn before the page
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A config in which every setting that has a control differs from its default.
+    fn all_changed() -> Config {
+        Config {
+            resolution: Resolution::P720,
+            fps: 30,
+            record_format: RecordFormat::Mkv,
+            video_encoder: VideoEncoderKind::X264,
+            audio_encoder: AudioEncoder::Opus,
+            audio_bitrate_kbps: 96,
+            rate_control: RateControl::Cbr,
+            bitrate_kbps: 9000,
+            max_bitrate_kbps: 9000,
+            cqp: 40,
+            target_quality: 40,
+            keyint_sec: 9,
+            preset: "slow".into(),
+            tuning: "film".into(),
+            multipass: "fullres".into(),
+            profile: "main".into(),
+            lookahead: true,
+            adaptive_quantization: false,
+            b_frames: 1,
+            custom_encoder_options: "a=b".into(),
+            auto_memory: false,
+            max_memory_mb: 999,
+            file_prefix: "x".into(),
+            replay_seconds: 10,
+            hotkey: "Alt+F9".into(),
+            pause_hotkey: "Alt+F8".into(),
+            save_dir: "X:\\clips".into(),
+            monitor: 2,
+            capture_audio: false,
+            capture_mic: false,
+            capture_cursor: true,
+            notify_sound: false,
+            hdr_to_sdr: false,
+            mic_boost_percent: 200,
+            cpu_priority: CpuPriority::High,
+            gpu_priority: GpuPriority::High,
+            show_tips: false,
+            // config.toml only, not on any page
+            hdr_paper_white_nits: 0,
+            debug_log: false,
+        }
+    }
+
+    fn table(c: &Config) -> toml::Table {
+        toml::to_string(c).unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn defaults_resets_one_page_and_all_pages_together_reset_everything() {
+        let start = all_changed();
+        let mut touched = Vec::new();
+        for page in Page::ALL {
+            let mut c = start.clone();
+            reset_page(&mut c, page, VideoEncoderKind::NvencH264);
+            let (old, new, default) = (table(&start), table(&c), table(&Config::default()));
+            for (key, value) in new {
+                if value != old[&key] {
+                    assert_eq!(value, default[&key], "{key}");
+                    touched.push(key);
+                }
+            }
+        }
+        touched.sort();
+        let all: Vec<String> = table(&start).into_iter().map(|(k, _)| k).filter(|k| k != "hdr_paper_white_nits" && k != "debug_log").collect();
+        let mut all = all;
+        all.sort();
+        assert_eq!(touched, all, "every setting belongs to exactly one page");
     }
 }

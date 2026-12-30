@@ -143,6 +143,19 @@ pub fn resolution_choices(monitor: Option<&MonitorEntry>) -> Vec<Resolution> {
     Resolution::ALL.into_iter().filter(|r| r.target_height().is_none_or(|h| h < height)).collect()
 }
 
+/// Memory of this PC in MB, 0 if unknown.
+pub fn ram_mb() -> u32 {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    static RAM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *RAM.get_or_init(|| {
+        let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        match unsafe { GlobalMemoryStatusEx(&mut m) } {
+            Ok(()) => (m.ullTotalPhys / 1_048_576) as u32,
+            Err(_) => 0,
+        }
+    })
+}
+
 /// Is there a microphone (or any other recording device)?
 pub fn has_microphone() -> bool {
     use windows::Win32::Media::Audio::{eCapture, eConsole, IMMDeviceEnumerator, MMDeviceEnumerator};

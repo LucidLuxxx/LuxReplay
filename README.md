@@ -65,7 +65,7 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 | Video encoder | The encoders that work on this PC: NVIDIA, AMD or Intel hardware encoders, and x264, SVT-AV1 and AOM AV1 on the processor. |
 | Encoder settings | Rate control, bitrate or quality, keyframe interval, preset, tuning, multipass, profile, look-ahead, adaptive quantization, B-frames and custom options. The list changes with the encoder. |
 | Audio encoder, bitrate | AAC (default), Opus, FLAC, ALAC or PCM; 64 to 320 Kbps for AAC and Opus. The others are lossless. |
-| Memory limit | The most RAM the video buffer may use. When it is reached, the oldest footage goes first. |
+| Memory limit | The most RAM the replay may use. **Automatic** (default) works it out from your other settings, up to a quarter of the PC's memory. Untick it to choose a limit yourself. When the limit is reached, the oldest footage goes first. |
 | File name prefix | What saved clips' names start with. |
 | Frame rate | 30, 60 or 120 fps, as far as your monitor goes. Clips are constant frame rate (see below). |
 | Monitor | One numbered button per connected monitor, in the same order as Windows' Display settings. Hover a number to see that monitor's name. |
@@ -80,6 +80,9 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 | CPU priority | Normal by default. Choose Idle or Below normal to favor other apps, or Above normal or High to favor the recorder under CPU-heavy load. Applied within a couple of seconds. |
 | GPU priority | Normal by default. Lower levels favor a GPU-heavy game; higher levels favor recording when the GPU is busy. Capture restarts automatically when you change it. |
 | Feedback | Beep when a clip is saved or when recording is paused / resumed. |
+| Tips | When you change a setting, a pop-up explains it and offers suggestions that go well with it. On by default. |
+
+**Defaults** resets only the settings on the page you are looking at. Nothing is saved until you press **Apply**.
 
 ### Tray menu
 
