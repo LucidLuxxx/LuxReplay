@@ -10,6 +10,6 @@
 mod charts;
 pub mod checks;
 pub mod link;
-mod meter;
-mod report;
+pub mod meter;
+pub mod report;
 pub mod terminal;

@@ -38,13 +38,14 @@ pub const SAVE_LATER: &str = "--debug-report";
 /// Internal argument, with --debug: opened by the logging hotkey, so start logging right away and
 /// never come to the front.
 pub const LOG_NOW: &str = "--log";
+const REPORT: &str = "LuxReplay debug report";
 const TEMP_PREFIX: &str = "luxreplay-debug-";
-const CHATGPT: &str = "https://chatgpt.com/";
-const CLAUDE: &str = "https://claude.ai/new";
-const UPLOAD_HINT: &str = "Upload the file to an AI of your choice, such as ChatGPT or Claude. It begins with instructions for \
+pub const CHATGPT: &str = "https://chatgpt.com/";
+pub const CLAUDE: &str = "https://claude.ai/new";
+pub const UPLOAD_HINT: &str = "Upload the file to an AI of your choice, such as ChatGPT or Claude. It begins with instructions for \
     the AI, so you can send it as it is and get a summary with suggestions. Or add what you want, for example \
     \"smoother games\", \"better quality\" or \"smaller files\".";
-const PRIVACY_HINT: &str = "The file holds your settings, hardware and measurements. No video, no sound, and your user folder's name is \
+pub const PRIVACY_HINT: &str = "The file holds your settings, hardware and measurements. No video, no sound, and your user folder's name is \
     removed. It is only on your PC until you upload it.";
 
 /// Columns for the names in the panel, and for the figures behind a chart.
@@ -833,7 +834,7 @@ impl Terminal {
                 }
                 Some('s') => return Next::Resume,
                 // Saved first and completed afterwards, so that nothing is lost if the window is closed.
-                Some('y') | Some('\r') => match save(&self.session.report(&[])) {
+                Some('y') | Some('\r') => match save(&self.session.report(&[]), REPORT) {
                     Ok(p) => break p,
                     Err(e) => self.screen.write(&format!(
                         "\n{RED}The report could not be saved: {e}{RESET}\n{BOLD}[Y]{RESET} try again   {BOLD}[N]{RESET} don't save   {BOLD}[S]{RESET} go on logging\n"
@@ -904,12 +905,12 @@ fn for_file(text: &str) -> String {
 }
 
 /// Documents\LuxReplay-Reports, or next to config.toml if Windows doesn't allow that.
-fn save(report: &str) -> std::io::Result<PathBuf> {
+pub fn save(report: &str, name: &str) -> std::io::Result<PathBuf> {
     let documents = known_folder(&FOLDERID_Documents).map(|d| PathBuf::from(d).join("LuxReplay-Reports"));
     let mut result = Err(std::io::Error::other("no folder to save in"));
     for dir in documents.into_iter().chain([config_dir().join("reports")]) {
         result = std::fs::create_dir_all(&dir).and_then(|_| {
-            let path = unique_path(&dir, &local_now().file_stem("LuxReplay debug report"), "txt");
+            let path = unique_path(&dir, &local_now().file_stem(name), "txt");
             std::fs::write(&path, for_file(report)).map(|_| path)
         });
         if result.is_ok() {
@@ -919,11 +920,11 @@ fn save(report: &str) -> std::io::Result<PathBuf> {
     result
 }
 
-fn show_file(path: &Path) {
+pub fn show_file(path: &Path) {
     let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
 }
 
-fn open_website(url: &str) {
+pub fn open_website(url: &str) {
     unsafe {
         ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
     }
@@ -941,7 +942,7 @@ pub fn offer_to_save(file: Option<&String>) {
     let ask = |text: String, style| unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("LuxReplay"), style | MB_SETFOREGROUND) };
     let question = format!("Save a report of this debug session?\n\nAn AI such as ChatGPT or Claude can read it and suggest settings for you.\n\n{PRIVACY_HINT}");
     if ask(question, MB_YESNO | MB_ICONQUESTION) == IDYES {
-        let saved = std::fs::read_to_string(&file).and_then(|t| save(&t.trim_start_matches('\u{feff}').replace("\r\n", "\n")));
+        let saved = std::fs::read_to_string(&file).and_then(|t| save(&t.trim_start_matches('\u{feff}').replace("\r\n", "\n"), REPORT));
         match saved {
             Ok(path) => {
                 show_file(&path);

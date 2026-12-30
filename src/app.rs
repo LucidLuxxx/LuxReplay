@@ -10,12 +10,12 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 use windows::core::{w, HSTRING, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, ResetEvent, SetEvent, GetPriorityClass, ProcessPowerThrottling, SetPriorityClass,
+    CreateEventW, CreateMutexW, GetCurrentProcess, OpenProcess, ResetEvent, SetEvent, WaitForSingleObject, GetPriorityClass, ProcessPowerThrottling, SetPriorityClass,
     SetProcessInformation, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
-    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, PROCESS_SYNCHRONIZE,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
 };
@@ -35,6 +35,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_RESTART: u32 = WM_APP + 2;
 /// Sent by a debug terminal that wants reports; wParam is its process id.
 const WM_DEBUG: u32 = WM_APP + 3;
+/// Sent by the optimizer, which needs the graphics card for itself; wParam is its process id. Answers 1.
+const WM_HOLD: u32 = WM_APP + 4;
 const ID_HOTKEY: i32 = 1;
 const ID_PAUSE_HOTKEY: i32 = 2;
 const ID_DEBUG_TOGGLE_HOTKEY: i32 = 3;
@@ -49,12 +51,15 @@ const IDM_PAUSE: usize = 1004;
 const IDM_EXIT: usize = 1005;
 const IDM_DEBUG: usize = 1006;
 const IDM_RESET: usize = 1007;
+const IDM_OPTIMIZE: usize = 1008;
 
 struct State {
     cfg: Config,
     cfg_mtime: Option<SystemTime>,
     pipeline: Option<Pipeline>,
     paused: bool,
+    /// The optimizer is running: nothing is recorded until this process ends.
+    held_by: Option<HANDLE>,
     last_error: Option<String>,
     /// Keys (in config.toml) of the hotkeys Windows didn't accept.
     refused_hotkeys: Vec<&'static str>,
@@ -188,6 +193,48 @@ fn register_hotkeys(hwnd: HWND, st: &mut State) {
     }
 }
 
+// ---- optimizer ----------------------------------------------------------------------------------
+
+/// Ask a running recorder to stand aside until this process ends, and wait until it has.
+pub fn hold_recorder() {
+    let Some(recorder) = recorder_window() else { return };
+    let mut answer = 0;
+    unsafe {
+        SendMessageTimeoutW(recorder, WM_HOLD, WPARAM(std::process::id() as usize), LPARAM(0), SMTO_NORMAL, 10_000, Some(&mut answer));
+    }
+    crate::log!("the running recorder {}", if answer == 1 { "stands aside" } else { "could not be stopped and takes part in the measurements" });
+}
+
+/// Run this process like the recorder itself.
+pub fn use_recorder_priorities(cfg: &Config) {
+    opt_out_of_power_throttling();
+    apply_priority(cfg.cpu_priority);
+    apply_gpu_priority(cfg.gpu_priority);
+}
+
+fn hold(hwnd: HWND, st: &mut State, pid: u32) -> bool {
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else { return false };
+    if let Some(old) = st.held_by.replace(process) {
+        unsafe {
+            let _ = CloseHandle(old);
+        }
+    }
+    stop_pipeline(st);
+    tray_tip(hwnd, &idle_tip(st));
+    true
+}
+
+/// Record again once the optimizer has ended, however it did.
+fn release_hold(hwnd: HWND, st: &mut State) {
+    let Some(process) = st.held_by.filter(|p| unsafe { WaitForSingleObject(*p, 0) } == WAIT_OBJECT_0) else { return };
+    st.held_by = None;
+    unsafe {
+        let _ = CloseHandle(process);
+    }
+    start_pipeline(hwnd, st);
+    tray_tip(hwnd, &idle_tip(st));
+}
+
 // ---- debug terminal -----------------------------------------------------------------------------
 
 /// The window the debug terminal sends its request to, if LuxReplay is running.
@@ -227,7 +274,7 @@ fn report(hwnd: HWND, st: &mut State) {
     }
     let now = link::Snapshot {
         at_ms: crate::audio::now_hns() / 10_000,
-        paused: st.paused,
+        paused: st.paused || st.held_by.is_some(),
         error: st.last_error.clone().filter(|_| st.pipeline.is_none()),
         lost: link::lost(),
         rec: st.pipeline.as_ref().map(|p| p.numbers()),
@@ -303,7 +350,9 @@ fn toggle_pause(hwnd: HWND, st: &mut State, from_hotkey: bool) {
 }
 
 fn idle_tip(st: &State) -> String {
-    if st.paused {
+    if st.held_by.is_some() {
+        "LuxReplay - optimizing, not recording".to_string()
+    } else if st.paused {
         "LuxReplay - paused".to_string()
     } else if let Some(e) = &st.last_error {
         format!("LuxReplay - problem: {}", e.chars().take(60).collect::<String>())
@@ -317,7 +366,7 @@ fn idle_tip(st: &State) -> String {
 }
 
 fn start_pipeline(hwnd: HWND, st: &mut State) {
-    if st.paused {
+    if st.paused || st.held_by.is_some() {
         return;
     }
     match Pipeline::start(&st.cfg) {
@@ -351,7 +400,7 @@ fn stop_pipeline(st: &mut State) {
 
 fn do_save(hwnd: HWND, st: &mut State) {
     let Some(p) = &st.pipeline else {
-        balloon(hwnd, "LuxReplay", "Not recording right now.");
+        balloon(hwnd, "LuxReplay", if st.held_by.is_some() { "Not recording while your PC is being tested." } else { "Not recording right now." });
         return;
     };
     let dir = std::path::PathBuf::from(&st.cfg.save_dir);
@@ -638,9 +687,9 @@ fn reset_to_default(hwnd: HWND) {
     });
 }
 
-fn launch_settings() {
+fn launch_settings(page: Option<&str>) {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--settings").spawn();
+        let _ = std::process::Command::new(exe).arg("--settings").args(page).spawn();
     }
 }
 
@@ -675,6 +724,7 @@ unsafe fn show_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_STRING, IDM_SAVE, PCWSTR(save.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("Settings..."));
+    let _ = AppendMenuW(menu, MF_STRING, IDM_OPTIMIZE, w!("Optimize for this PC..."));
     let _ = AppendMenuW(menu, MF_STRING, IDM_FOLDER, w!("Open clips folder"));
     let _ = AppendMenuW(menu, MF_STRING, IDM_DEBUG, w!("Debug terminal..."));
     let _ = AppendMenuW(
@@ -745,6 +795,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
+        WM_HOLD => {
+            let held = STATE.with(|s| s.try_borrow_mut().is_ok_and(|mut s| s.as_mut().is_some_and(|st| hold(hwnd, st, wp.0 as u32))));
+            LRESULT(held as isize)
+        }
         WM_TIMER if wp.0 == TIMER_DEBUG => {
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
@@ -756,6 +810,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp.0 == TIMER_CFG => {
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
+                    release_hold(hwnd, st);
                     let m = cfg_mtime();
                     if m != st.cfg_mtime {
                         st.cfg_mtime = m;
@@ -789,7 +844,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TRAY => {
             match (lp.0 as u32) & 0xFFFF {
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
-                WM_LBUTTONDBLCLK => launch_settings(),
+                WM_LBUTTONDBLCLK => launch_settings(None),
                 _ => {}
             }
             LRESULT(0)
@@ -801,7 +856,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         do_save(hwnd, st);
                     }
                 }),
-                IDM_SETTINGS => launch_settings(),
+                IDM_SETTINGS => launch_settings(None),
+                IDM_OPTIMIZE => launch_settings(Some(crate::settings::OPTIMIZE)),
                 IDM_DEBUG => {
                     let _ = launch_debug_terminal();
                 }
@@ -859,7 +915,7 @@ pub fn run(autostart: bool) {
         let _mutex = CreateMutexW(None, true, &name);
         if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
             if !autostart {
-                launch_settings(); // starting it a second time by hand just opens the settings
+                launch_settings(None); // starting it a second time by hand just opens the settings
             }
             return;
         }
@@ -905,6 +961,7 @@ pub fn run(autostart: bool) {
             cfg,
             pipeline: None,
             paused: crate::config::load_paused(),
+            held_by: None,
             last_error: None,
             tick: 0,
         };

@@ -127,6 +127,11 @@ impl Segment {
         Segment { title, seconds: 0, settle: SETTLE, changed: true, sums: [none; COUNT] }
     }
 
+    /// For measurements that begin when everything has calmed down already.
+    pub fn settled(title: String) -> Segment {
+        Segment { settle: 0, ..Segment::new(title) }
+    }
+
     pub fn add(&mut self, s: &Sample) {
         if self.settle > 0 {
             self.settle -= 1;

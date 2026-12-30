@@ -196,6 +196,13 @@ pub fn monitor_entries() -> Vec<MonitorEntry> {
         .collect()
 }
 
+/// Left, top, width and height of a monitor on the desktop; `index` as in `Config::monitor`.
+pub fn monitor_rect(index: u32) -> Option<(i32, i32, u32, u32)> {
+    let mons = list_monitors().ok().filter(|m| !m.is_empty())?;
+    let m = pick_monitor(&mons, index);
+    Some((m.left, m.top, m.width, m.height))
+}
+
 /// The active display path (adapter + source + target ids) for a GDI device name like \\.\DISPLAY1.
 fn display_path_for(device_name: &[u16; 32]) -> Option<DISPLAYCONFIG_PATH_INFO> {
     unsafe {
@@ -567,13 +574,13 @@ struct Tonemap {
     size: (u32, u32),
 }
 
-fn compile(entry: PCSTR, profile: PCSTR) -> std::result::Result<Vec<u8>, String> {
+pub fn compile(source: &str, entry: PCSTR, profile: PCSTR) -> std::result::Result<Vec<u8>, String> {
     unsafe {
         let mut code: Option<ID3DBlob> = None;
         let mut errs: Option<ID3DBlob> = None;
         let r = D3DCompile(
-            HLSL.as_ptr() as *const _,
-            HLSL.len(),
+            source.as_ptr() as *const _,
+            source.len(),
             PCSTR::null(),
             None,
             None::<&ID3DInclude>,
@@ -598,8 +605,8 @@ fn compile(entry: PCSTR, profile: PCSTR) -> std::result::Result<Vec<u8>, String>
 impl Tonemap {
     fn new(gpu: &Gpu, size: (u32, u32), params: ToneParams) -> std::result::Result<Self, String> {
         let e = |what: &str, err: Error| format!("{what}: {err}");
-        let vs_code = compile(s!("vs_main"), s!("vs_5_0"))?;
-        let ps_code = compile(s!("ps_main"), s!("ps_5_0"))?;
+        let vs_code = compile(HLSL, s!("vs_main"), s!("vs_5_0"))?;
+        let ps_code = compile(HLSL, s!("ps_main"), s!("ps_5_0"))?;
         unsafe {
             let d = &gpu.device;
             let mut vs = None;

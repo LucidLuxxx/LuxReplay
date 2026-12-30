@@ -29,6 +29,8 @@ mod folderpick;
 #[cfg(windows)]
 mod mux;
 #[cfg(windows)]
+mod optimize;
+#[cfg(windows)]
 mod pipeline;
 #[cfg(windows)]
 mod settings;
@@ -46,12 +48,18 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == debug::terminal::SAVE_LATER) {
         return debug::terminal::offer_to_save(args.get(i + 1));
     }
+    if args.iter().any(|a| a == optimize::CONDUCT) {
+        return optimize::run::conduct();
+    }
+    if let Some(i) = args.iter().position(|a| a == optimize::SCENE) {
+        return optimize::scene::run(args.get(i + 1).and_then(|m| m.parse().ok()).unwrap_or(0));
+    }
     if let Err(e) = ffmpeg::load() {
         app::fatal(&e);
         return;
     }
     if args.iter().any(|a| a == "--settings") {
-        settings::run();
+        settings::run(args.iter().any(|a| a == settings::OPTIMIZE));
     } else {
         logger::init(config::Config::load().debug_log);
         // --autostart is what the Task Scheduler entry passes: if LuxReplay is already running

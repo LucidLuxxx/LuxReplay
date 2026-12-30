@@ -217,13 +217,18 @@ fn pixel_rate(w: u32, h: u32, fps: u32) -> f64 {
     w as f64 * h as f64 * fps
 }
 
-/// A bitrate at which games look good in this picture size.
+/// What a picture needs to look good in games, in kbps.
+pub fn good_kbps(codec: VideoCodec, w: u32, h: u32, fps: u32) -> f64 {
+    pixel_rate(w, h, fps) * 0.2 * codec.relative_size() / 1000.0
+}
+
+/// The same as a sensible setting.
 pub fn suggested_bitrate_kbps(codec: VideoCodec, w: u32, h: u32, fps: u32) -> u32 {
-    let kbps = pixel_rate(w, h, fps) * 0.2 * codec.relative_size() / 1000.0;
+    let kbps = good_kbps(codec, w, h, fps);
     ((kbps / 1000.0).round() as u32 * 1000).clamp(3000, MAX_BITRATE)
 }
 
-/// The same as a ceiling, with room for busy scenes.
+/// And as a ceiling, with room for busy scenes.
 pub fn suggested_max_bitrate_kbps(codec: VideoCodec, w: u32, h: u32, fps: u32) -> u32 {
     (suggested_bitrate_kbps(codec, w, h, fps) * 3 / 2).div_ceil(5000) * 5000
 }

@@ -11,6 +11,8 @@ hotkey it saves that footage to a video file. Nothing is written to disk until y
   profile, B-frames and more, or leave the defaults alone.
 - **Knows your PC.** Settings only offers encoders that really start on your hardware, and the frame rates and
   resolutions your monitor can show. The window follows the Windows light/dark theme.
+- **Optimizes itself.** One click plays a short mini game, records it with different settings, and finds the best
+  quality your PC can record without slowing games down.
 - **Self-contained.** No background services. It sits in the system tray and is available as either an
   installer or a portable download.
 - **HDR friendly.** If your monitor is in HDR mode, clips are converted to SDR on the GPU so they don't
@@ -87,6 +89,41 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 
 **Defaults** resets only the settings on the page you are looking at. Nothing is saved until you press **Apply**.
 
+### Optimize for this PC
+
+**Settings > Optimize** (or the tray menu) finds the best recording settings by trying them out. Answer a few questions (what
+matters most, highest frame rate, smooth or sharp, whether clips must play everywhere, and optionally how large a clip may get)
+and press **Test my PC**. A mini game then plays by itself in full screen for about two to four minutes while LuxReplay records
+it with one group of settings after the other. **Esc** cancels. Close your games first; the picture moves fast and flashes.
+
+It measures the game's average and slowest frame rate with and without recording, lost and repeated frames in the clip, and how
+busy the graphics card's encoder and the processor are. What costs most is decided first:
+
+1. The game alone, and the smallest possible recording. Capturing the screen costs a little whatever the settings, and that part
+   isn't held against better ones.
+2. Frame rate and resolution, from the best your monitor can show downwards until your PC has headroom.
+3. The encoder's preset, multipass and look-ahead: as high as fits (P5 becomes P6 if there is room).
+4. The quality level and maximum bitrate, from the measured bitrate, your size limit and the memory the replay may use.
+5. The result once more, for longer. If it doesn't hold, it goes a step down. This time a 10-second clip is really saved to your
+   clips folder, to check its size, length and sound, and deleted again. If it is above your size limit, the bitrate goes down.
+
+Lossless is left out on purpose: such clips are often ten times larger or more, don't fit into memory and don't play in many programs.
+
+You then see your settings next to the recommended ones, with the reasons. **Nothing changes until you press *Use these settings*,**
+and only resolution, frame rate and video encoder settings ever do. Hotkeys, folders, sound, microphone, monitor, replay length
+and everything else stay as they are.
+
+Everything is logged from the first second. After each test, also a failed one, a report is saved in `LuxReplay-Reports` in your
+Documents folder. Like the debug terminal's, it begins with instructions for an AI, so you can upload it to ChatGPT or Claude as
+it is. It holds no video or sound, and your user folder's name is removed.
+
+The game shows its frame rate in the corner. It draws as fast as it can and never waits for the monitor, so fixed refresh rates,
+G-SYNC, FreeSync and V-Sync don't change the result. If a frame rate limiter is active, the test works around it and tells you.
+
+The recorder pauses during the test and starts again by itself, with an empty replay buffer. The test also works while recording is
+paused; it stays paused afterwards. A test scene can't stand for every
+game: if one still runs worse than you like, choose *Smooth games* and test again.
+
 ### Debug terminal
 
 **Settings > General > Open debug terminal** (or the tray menu) opens a terminal window that shows what LuxReplay is doing
@@ -125,7 +162,7 @@ LuxReplay only measures and reports while the terminal shows live figures or log
 
 ### Tray menu
 
-Save now, Settings, Open clips folder, Debug terminal, Pause recording, Reset to default, Exit. A paused recorder stays paused after you
+Save now, Settings, Optimize for this PC, Open clips folder, Debug terminal, Pause recording, Reset to default, Exit. A paused recorder stays paused after you
 exit and restart LuxReplay (or restart the PC) until you un-pause it from the same menu.
 
 **Reset to default...** asks first, then deletes `config.toml` and creates a new one, so every setting on every page is back to
@@ -229,6 +266,7 @@ Windows install without the Visual C++ Redistributable.
 | Tray, hotkey | `src/app.rs`, `src/hotkey.rs` | Hidden window, tray icon, global hotkey. |
 | Settings window | `src/settings.rs` | egui. It runs as a separate short-lived process (`LuxReplay.exe --settings`), so no UI code is loaded while you game. |
 | Debug terminal | `src/debug/` | A separate process (`LuxReplay.exe --debug`). The recorder reports to it through a named pipe, only while it is open; CPU and GPU use are measured by the terminal itself. |
+| Optimizer | `src/optimize/` | `plan.rs` decides what to try and judges it, `run.rs` records with the real pipeline and measures, `scene.rs` and `scene.hlsl` are the mini game. Test scene and recording run in processes of their own. |
 | Start with Windows | `src/startup.rs` | Task Scheduler task via `schtasks.exe`. |
 | Config | `src/config.rs` | TOML file in `%APPDATA%\LuxReplay`. |
 

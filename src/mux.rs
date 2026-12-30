@@ -37,13 +37,13 @@ pub fn write_clip(
     }
     let r = write(path, format, video, fps, vp, audio);
     if r.is_err() {
-        remove_partial(path, format);
+        remove_clip(path, format);
     }
     r
 }
 
-/// Don't leave a broken file behind, e.g. when the disk is full.
-fn remove_partial(path: &Path, format: RecordFormat) {
+/// Delete a clip with all its files. Also so that no broken one stays behind, e.g. when the disk is full.
+pub fn remove_clip(path: &Path, format: RecordFormat) {
     let _ = std::fs::remove_file(path);
     if format == RecordFormat::Hls {
         let stem = path.with_extension("").to_string_lossy().into_owned();

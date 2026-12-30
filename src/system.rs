@@ -101,7 +101,7 @@ pub fn probe_encoders() -> Vec<EncoderCaps> {
 }
 
 /// PCI vendor id -> the encoder family of that vendor.
-fn vendor_family(vendor: u32) -> Option<Family> {
+pub fn vendor_family(vendor: u32) -> Option<Family> {
     match vendor {
         0x10DE => Some(Family::Nvenc),
         0x1002 | 0x1022 => Some(Family::Amf),

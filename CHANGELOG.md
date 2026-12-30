@@ -2,6 +2,7 @@
 
 ## 1.2.0-beta.1
 
+- **Optimize for this PC** (Settings > Optimize, or the tray menu): answer a few questions, and a self-playing mini game tests your PC for a few minutes. LuxReplay records it with different settings, measures what each costs the game, and recommends the best quality that leaves headroom. It saves a short clip to check the real file size, then deletes it. A fixed refresh rate, G-SYNC or V-Sync doesn't affect the result. Each test leaves a report that an AI such as ChatGPT or Claude can explain. You see the result and the reasons before anything changes, and only resolution, frame rate and video encoder settings can change.
 - **New Settings window:** resizable, sorted into pages, and it follows the Windows light/dark theme. It also closes when you choose Exit in the tray menu.
 - **Ten recording formats:** Hybrid MP4 (default), Hybrid MOV, MKV, MP4, MOV, fragmented MP4 and MOV, FLV, MPEG-TS and HLS.
 - **More video encoders:** NVIDIA NVENC, AMD AMF and Intel Quick Sync, plus x264, SVT-AV1 and AOM AV1 on the processor.

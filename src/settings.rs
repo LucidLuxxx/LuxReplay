@@ -8,18 +8,25 @@ use crate::capture::{monitor_entries, MonitorEntry};
 use crate::config::*;
 use crate::encopts::*;
 use crate::hotkey;
+use crate::optimize::page::OptimizePage;
+use crate::optimize::plan::merge;
 use crate::system::{self, EncoderCaps};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use std::sync::mpsc::{channel, Receiver};
 
 const TITLE: &str = "LuxReplay - Settings";
+/// Argument, with --settings: begin on the Optimize page.
+pub const OPTIMIZE: &str = "optimize";
 const LABEL_W: f32 = 150.0;
 const CONTROL_W: f32 = 340.0;
 const ICON: &[u8] = include_bytes!("../assets/icon64.rgba");
 
-pub fn run() {
+pub fn run(optimize: bool) {
     let development = cfg!(debug_assertions) && std::env::var_os("LUXREPLAY_UI").is_some();
     if !development && focus_existing_window() {
+        if optimize {
+            signal(optimize_event());
+        }
         return;
     }
     close_together_with_the_recorder();
@@ -31,7 +38,7 @@ pub fn run() {
             .with_icon(egui::IconData { rgba: ICON.to_vec(), width: 64, height: 64 }),
         ..Default::default()
     };
-    let _ = eframe::run_native("LuxReplay", opts, Box::new(|cc| Ok(Box::new(Settings::new(&cc.egui_ctx)))));
+    let _ = eframe::run_native("LuxReplay", opts, Box::new(|cc| Ok(Box::new(Settings::new(&cc.egui_ctx, optimize)))));
 }
 
 /// Settings opened twice: bring the first window to the front instead of showing a second one.
@@ -48,6 +55,20 @@ fn focus_existing_window() -> bool {
         }
         let _ = SetForegroundWindow(hwnd);
         true
+    }
+}
+
+/// Signalled when an open Settings window should go to the Optimize page.
+fn optimize_event() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::System::Threading::CreateEventW;
+    unsafe { CreateEventW(None, false, false, &app::instance_name("Local\\LuxReplayOptimizePage")) }.ok()
+}
+
+fn signal(event: Option<windows::Win32::Foundation::HANDLE>) {
+    if let Some(e) = event {
+        unsafe {
+            let _ = windows::Win32::System::Threading::SetEvent(e);
+        }
     }
 }
 
@@ -71,10 +92,11 @@ enum Page {
     Audio,
     Hotkeys,
     General,
+    Optimize,
 }
 
 impl Page {
-    const ALL: [Page; 5] = [Page::Replay, Page::Recording, Page::Audio, Page::Hotkeys, Page::General];
+    const ALL: [Page; 6] = [Page::Replay, Page::Recording, Page::Audio, Page::Hotkeys, Page::General, Page::Optimize];
 
     fn title(self) -> &'static str {
         match self {
@@ -83,6 +105,7 @@ impl Page {
             Page::Audio => "Audio",
             Page::Hotkeys => "Hotkeys",
             Page::General => "General",
+            Page::Optimize => "Optimize",
         }
     }
 
@@ -93,6 +116,7 @@ impl Page {
             Page::Audio => "What is heard in your clips",
             Page::Hotkeys => "Work everywhere, also inside games",
             Page::General => "Startup, priority and feedback",
+            Page::Optimize => "Finds the best settings for this PC by trying them out",
         }
     }
 }
@@ -138,6 +162,7 @@ fn reset_page(cfg: &mut Config, page: Page, encoder: EncoderSettings) {
             cfg.cpu_priority = d.cpu_priority;
             cfg.gpu_priority = d.gpu_priority;
         }
+        Page::Optimize => {} // has no settings of its own
     }
 }
 
@@ -196,11 +221,14 @@ struct Settings {
     autostart: bool,
     autostart_saved: bool,
     autostart_stale: bool,
+    optimize: OptimizePage,
+    /// Receives something when the tray menu asks for the Optimize page.
+    go_to_optimize: Option<Receiver<()>>,
     was_focused: bool,
 }
 
 impl Settings {
-    fn new(ctx: &egui::Context) -> Self {
+    fn new(ctx: &egui::Context, optimize: bool) -> Self {
         apply_style(ctx);
         let (mut cfg, config_problems) = Config::load_with_report();
         let saved = cfg.clone();
@@ -214,7 +242,7 @@ impl Settings {
             repaint.request_repaint();
         });
         #[allow(unused_mut)]
-        let mut page = Page::Replay;
+        let mut page = if optimize { Page::Optimize } else { Page::Replay };
         #[cfg(debug_assertions)] // development aid: LUXREPLAY_UI=<page number>[,light|dark]
         if let Ok(v) = std::env::var("LUXREPLAY_UI") {
             page = v.chars().next().and_then(|c| c.to_digit(10)).and_then(|n| Page::ALL.get(n as usize).copied()).unwrap_or(page);
@@ -226,6 +254,8 @@ impl Settings {
         }
         Settings {
             page,
+            optimize: OptimizePage::new(&saved),
+            go_to_optimize: watch_optimize_event(ctx),
             icon: ctx.load_texture("icon", egui::ColorImage::from_rgba_unmultiplied([64, 64], ICON), egui::TextureOptions::LINEAR),
             saved,
             cfg,
@@ -295,6 +325,20 @@ impl Settings {
                     self.status = format!("{} Couldn't change the startup entry: {e}", self.status);
                 }
             }
+        }
+    }
+
+    /// Save what the optimizer recommends. Other changes on the pages stay as they are, saved or not.
+    fn use_optimized(&mut self, new: Config) {
+        match new.save() {
+            Ok(()) => {
+                merge(&mut self.cfg, &new);
+                self.saved = new;
+                self.config_problems.clear();
+                self.note.clear();
+                self.status = "Saved. The recorder picks it up within a couple of seconds.".into();
+            }
+            Err(e) => self.status = format!("Could not save settings: {e}"),
         }
     }
 
@@ -589,6 +633,9 @@ impl Settings {
             });
             encoder_rows(ui, &mut s, &caps);
         });
+        if ui.button("Find the best settings for this PC...").clicked() {
+            self.page = Page::Optimize;
+        }
         if s.encoder != before.encoder {
             self.status = format!("Recommended settings for {} are filled in.", s.encoder.label());
         }
@@ -843,7 +890,7 @@ fn encoder_rows(ui: &mut egui::Ui, s: &mut EncoderSettings, caps: &EncoderCaps) 
 
 // ---- building blocks ----------------------------------------------------------------------------
 
-fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+pub fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::group(ui.style()).inner_margin(Margin::same(16)).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.label(RichText::new(title).strong().size(15.0));
@@ -853,7 +900,7 @@ fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(12.0);
 }
 
-fn row(ui: &mut egui::Ui, label: &str, tip: &str, add: impl FnOnce(&mut egui::Ui)) {
+pub fn row(ui: &mut egui::Ui, label: &str, tip: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
         ui.set_min_height(30.0);
         ui.allocate_ui_with_layout(egui::vec2(LABEL_W, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -874,7 +921,7 @@ fn fit_slider(ui: &mut egui::Ui) {
     ui.spacing_mut().slider_width = w;
 }
 
-fn hint(ui: &mut egui::Ui, text: &str) {
+pub fn hint(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).weak().small()).wrap());
 }
 
@@ -892,12 +939,26 @@ fn choice<'a>(ui: &mut egui::Ui, id: &str, list: impl Iterator<Item = &'a Choice
     });
 }
 
-fn warn_color(ui: &egui::Ui) -> Color32 {
+pub fn warn_color(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode {
         Color32::from_rgb(240, 160, 90)
     } else {
         Color32::from_rgb(170, 80, 10)
     }
+}
+
+fn watch_optimize_event(ctx: &egui::Context) -> Option<Receiver<()>> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+    let event = optimize_event()?.0 as usize; // stays open until the process ends
+    let (tx, rx) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        while unsafe { WaitForSingleObject(HANDLE(event as *mut _), INFINITE) }.0 == 0 && tx.send(()).is_ok() {
+            ctx.request_repaint();
+        }
+    });
+    Some(rx)
 }
 
 /// Both themes are set up once; egui then shows the one Windows is set to, also when it changes
@@ -943,6 +1004,12 @@ impl eframe::App for Settings {
             self.probe = None;
             self.encoders = found;
             self.refit();
+        }
+        if self.optimize.finished() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if self.go_to_optimize.as_ref().is_some_and(|rx| rx.try_iter().last().is_some()) {
+            self.page = Page::Optimize;
         }
         // Coming back to the window: monitors or a microphone may have been plugged in meanwhile.
         let focused = ctx.input(|i| i.focused);
@@ -1004,7 +1071,7 @@ impl Settings {
                 // The recommended encoder is only known once this PC has been checked.
                 let ready = self.page != Page::Recording || self.probe.is_none();
                 let tip = format!("Resets the settings on the {} page. Nothing is saved until you press Apply.", self.page.title());
-                if ui.add_enabled(ready, egui::Button::new("Defaults")).on_hover_text(tip).clicked() {
+                if self.page != Page::Optimize && ui.add_enabled(ready, egui::Button::new("Defaults")).on_hover_text(tip).clicked() {
                     self.defaults();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1043,11 +1110,16 @@ impl Settings {
                         Page::Audio => self.audio_page(ui),
                         Page::Hotkeys => self.hotkeys_page(ui),
                         Page::General => self.general_page(ui),
+                        Page::Optimize => {
+                            if let Some(new) = self.optimize.show(ui, &self.saved) {
+                                self.use_optimized(new);
+                            }
+                        }
                     });
                 });
             });
         });
-        if let Some(topic) = advice::changed(&before, &self.cfg) {
+        if let Some(topic) = advice::changed(&before, &self.cfg).filter(|_| self.page != Page::Optimize) {
             self.next_tip = Some(topic);
         }
         // Nothing pops up while a slider is being dragged.
@@ -1118,6 +1190,8 @@ mod tests {
         apply_style(ctx);
         Settings {
             page,
+            optimize: OptimizePage::new(&Config::default()),
+            go_to_optimize: None,
             icon: ctx.load_texture("icon", egui::ColorImage::from_rgba_unmultiplied([64, 64], ICON), egui::TextureOptions::LINEAR),
             cfg: Config::default(),
             saved: Config::default(),
