@@ -170,6 +170,10 @@ pub struct Config {
     pub hotkey: String,
     /// Optional hotkey that pauses and resumes recording. Empty = none.
     pub pause_hotkey: String,
+    /// Optional hotkey that opens the debug terminal minimized, ready to log. Empty = none.
+    pub debug_open_hotkey: String,
+    /// Optional hotkey that starts and stops logging in the debug terminal. Empty = none.
+    pub debug_toggle_hotkey: String,
     pub save_dir: String,
     /// 0 = primary monitor, otherwise the monitor number shown in Settings (1, 2, 3, ... in
     /// Windows' display order). A number that no longer exists falls back to the primary monitor.
@@ -253,6 +257,8 @@ impl Default for Config {
             replay_seconds: 60,
             hotkey: "Ctrl+Shift+F10".to_string(),
             pause_hotkey: String::new(),
+            debug_open_hotkey: String::new(),
+            debug_toggle_hotkey: String::new(),
             save_dir: default_save_dir(),
             monitor: 0,
             capture_audio: true,
@@ -429,12 +435,18 @@ impl Config {
         e.sanitize();
         self.set_encoder_settings(e);
         self.fit_codecs_to_format();
-        self.pause_hotkey = self.pause_hotkey.trim().to_string();
-        if self.pause_hotkey.eq_ignore_ascii_case(self.hotkey.trim()) {
-            self.pause_hotkey.clear(); // one key combination can't do two things
-        }
         if self.hotkey.trim().is_empty() {
             self.hotkey = Config::default().hotkey;
+        }
+        let mut taken = vec![self.hotkey.trim().to_ascii_lowercase()];
+        for keys in [&mut self.pause_hotkey, &mut self.debug_open_hotkey, &mut self.debug_toggle_hotkey] {
+            *keys = keys.trim().to_string();
+            let same = keys.to_ascii_lowercase();
+            if taken.contains(&same) {
+                keys.clear(); // one key combination can't do two things
+            } else if !same.is_empty() {
+                taken.push(same);
+            }
         }
     }
 
@@ -659,6 +671,21 @@ mod tests {
         let mut ok = Config { pause_hotkey: " Ctrl+Shift+F11 ".into(), ..Config::default() };
         ok.sanitize();
         assert_eq!(ok.pause_hotkey, "Ctrl+Shift+F11");
+    }
+
+    #[test]
+    fn debug_hotkeys_are_optional_and_every_hotkey_does_one_thing() {
+        let old: Config = toml::from_str("hotkey = \"Alt+F9\"\n").unwrap();
+        assert!(old.debug_open_hotkey.is_empty() && old.debug_toggle_hotkey.is_empty());
+        let mut c = Config {
+            pause_hotkey: "Alt+F8".into(),
+            debug_open_hotkey: "alt+f8".into(),
+            debug_toggle_hotkey: " Alt+F7 ".into(),
+            ..Config::default()
+        };
+        c.sanitize();
+        assert_eq!((c.pause_hotkey.as_str(), c.debug_open_hotkey.as_str(), c.debug_toggle_hotkey.as_str()), ("Alt+F8", "", "Alt+F7"));
+        assert!(!c.needs_restart(&Config::default()));
     }
 
     #[test]

@@ -109,6 +109,8 @@ pub struct Segment {
     /// Seconds measured, not counting the first few after a change.
     pub seconds: u32,
     settle: u32,
+    /// Began with a change of settings, so comparing it with the one before says something.
+    pub changed: bool,
     sums: [Sum; COUNT],
 }
 
@@ -120,7 +122,7 @@ const COMPARE_AFTER: u32 = 10;
 impl Segment {
     pub fn new(title: String) -> Segment {
         let none = Sum { n: 0, total: 0.0, min: f64::MAX, max: f64::MIN };
-        Segment { title, seconds: 0, settle: SETTLE, sums: [none; COUNT] }
+        Segment { title, seconds: 0, settle: SETTLE, changed: true, sums: [none; COUNT] }
     }
 
     pub fn add(&mut self, s: &Sample) {
@@ -161,7 +163,7 @@ impl Segment {
 /// is enough to compare.
 pub fn impact(segments: &[Segment]) -> Option<Vec<String>> {
     let (new, before) = segments.split_last()?;
-    if new.seconds != COMPARE_AFTER {
+    if !new.changed || new.seconds != COMPARE_AFTER {
         return None;
     }
     let old = before.iter().rev().find(|s| s.seconds >= 5)?;
@@ -433,6 +435,15 @@ mod tests {
         assert_eq!(said.len(), 1, "said once");
         assert_eq!(said[0].len(), 1);
         assert!(said[0][0].starts_with("LuxReplay CPU") && said[0][0].ends_with("2.0 % -> 4.0 %"), "{said:?}");
+    }
+
+    #[test]
+    fn resuming_is_not_a_change() {
+        let mut all = vec![Segment::new("a".into()), Segment { changed: false, ..Segment::new("resumed".into()) }];
+        for i in 0..40 {
+            all[i / 20].add(&sample(i as f64, 0.0));
+            assert!(impact(&all).is_none());
+        }
     }
 
     #[test]

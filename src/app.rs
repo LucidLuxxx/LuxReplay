@@ -2,7 +2,7 @@
 //! toolkit; "Settings" launches this same exe with --settings in its own short-lived process.
 
 use crate::config::{Config, CpuPriority, GpuPriority};
-use crate::debug::{checks, link};
+use crate::debug::{checks, link, terminal};
 use crate::hotkey;
 use crate::pipeline::Pipeline;
 use crate::util;
@@ -36,6 +36,8 @@ const WM_RESTART: u32 = WM_APP + 2;
 const WM_DEBUG: u32 = WM_APP + 3;
 const ID_HOTKEY: i32 = 1;
 const ID_PAUSE_HOTKEY: i32 = 2;
+const ID_DEBUG_OPEN_HOTKEY: i32 = 3;
+const ID_DEBUG_TOGGLE_HOTKEY: i32 = 4;
 const TIMER_CFG: usize = 1;
 const TIMER_RESUME: usize = 2;
 /// Only runs while a debug terminal is open.
@@ -53,8 +55,8 @@ struct State {
     pipeline: Option<Pipeline>,
     paused: bool,
     last_error: Option<String>,
-    hotkey_ok: bool,
-    pause_hotkey_ok: bool,
+    /// Keys (in config.toml) of the hotkeys Windows didn't accept.
+    refused_hotkeys: Vec<&'static str>,
     tick: u32,
     debug: DebugReports,
 }
@@ -152,9 +154,6 @@ fn balloon(hwnd: HWND, title: &str, text: &str) {
 }
 
 fn register_hotkey(hwnd: HWND, id: i32, s: &str) -> bool {
-    unsafe {
-        let _ = UnregisterHotKey(Some(hwnd), id);
-    }
     match hotkey::parse(s) {
         Some(h) if hotkey::is_acceptable(h) => unsafe {
             RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(h.modifiers) | MOD_NOREPEAT, h.vk).is_ok()
@@ -163,21 +162,29 @@ fn register_hotkey(hwnd: HWND, id: i32, s: &str) -> bool {
     }
 }
 
-/// (Re)register both hotkeys and tell the user about any that Windows refused. The pause hotkey is
-/// optional: an empty setting just means none.
-fn register_hotkeys(hwnd: HWND, st: &mut State) {
-    st.hotkey_ok = register_hotkey(hwnd, ID_HOTKEY, &st.cfg.hotkey);
-    if !st.hotkey_ok {
-        balloon(hwnd, "Hotkey not available", &format!("{} is invalid or already used by another program.", st.cfg.hotkey));
-    }
-    st.pause_hotkey_ok = true;
-    if st.cfg.pause_hotkey.is_empty() {
+fn unregister_hotkeys(hwnd: HWND) {
+    for id in [ID_HOTKEY, ID_PAUSE_HOTKEY, ID_DEBUG_OPEN_HOTKEY, ID_DEBUG_TOGGLE_HOTKEY] {
         unsafe {
-            let _ = UnregisterHotKey(Some(hwnd), ID_PAUSE_HOTKEY);
+            let _ = UnregisterHotKey(Some(hwnd), id);
         }
-    } else if !register_hotkey(hwnd, ID_PAUSE_HOTKEY, &st.cfg.pause_hotkey) {
-        st.pause_hotkey_ok = false;
-        balloon(hwnd, "Pause hotkey not available", &format!("{} is invalid or already used by another program.", st.cfg.pause_hotkey));
+    }
+}
+
+/// (Re)register all hotkeys and tell the user about any that Windows refused. All but the save
+/// hotkey are optional: an empty setting just means none.
+fn register_hotkeys(hwnd: HWND, st: &mut State) {
+    unregister_hotkeys(hwnd); // all of them first, because two may have swapped their keys
+    st.refused_hotkeys.clear();
+    for (id, key, title, keys) in [
+        (ID_HOTKEY, "hotkey", "Hotkey not available", &st.cfg.hotkey),
+        (ID_PAUSE_HOTKEY, "pause_hotkey", "Pause hotkey not available", &st.cfg.pause_hotkey),
+        (ID_DEBUG_OPEN_HOTKEY, "debug_open_hotkey", "Debug terminal hotkey not available", &st.cfg.debug_open_hotkey),
+        (ID_DEBUG_TOGGLE_HOTKEY, "debug_toggle_hotkey", "Debug logging hotkey not available", &st.cfg.debug_toggle_hotkey),
+    ] {
+        if !keys.is_empty() && !register_hotkey(hwnd, id, keys) {
+            st.refused_hotkeys.push(key);
+            balloon(hwnd, title, &format!("{keys} is invalid or already used by another program."));
+        }
     }
 }
 
@@ -236,8 +243,7 @@ fn report(hwnd: HWND, st: &mut State) {
             error: now.error.as_deref(),
             recording: st.pipeline.as_ref().map(|p| &p.running).zip(now.rec.as_ref()),
             rates,
-            hotkey_ok: st.hotkey_ok,
-            pause_hotkey_ok: st.pause_hotkey_ok,
+            refused_hotkeys: &st.refused_hotkeys,
             cpu_priority: cpu_priority_in_force(),
             gpu_priority: gpu_priority_in_force(),
         };
@@ -575,6 +581,20 @@ pub fn launch_debug_terminal() -> std::io::Result<()> {
     std::process::Command::new(std::env::current_exe()?).arg("--debug").spawn().map(|_| ())
 }
 
+/// From a hotkey, so probably in the middle of a game: the window must not take the focus.
+fn launch_debug_terminal_minimized(log_now: bool) {
+    use std::os::windows::process::CommandExt;
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut c = std::process::Command::new(exe);
+    c.args(["--debug", terminal::MINIMIZED]).show_window(SW_SHOWMINNOACTIVE.0 as u16);
+    if log_now {
+        c.arg(terminal::LOG_NOW);
+    }
+    if let Err(e) = c.spawn() {
+        crate::log!("could not open the debug terminal: {}", e);
+    }
+}
+
 fn open_folder(dir: &str) {
     let _ = std::fs::create_dir_all(dir);
     let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
@@ -609,16 +629,24 @@ unsafe fn show_menu(hwnd: HWND) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
-            let id = wp.0 as i32;
-            STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    if id == ID_PAUSE_HOTKEY {
-                        toggle_pause(hwnd, st, true);
-                    } else {
-                        do_save(hwnd, st);
+            match wp.0 as i32 {
+                ID_DEBUG_OPEN_HOTKEY => launch_debug_terminal_minimized(false),
+                ID_DEBUG_TOGGLE_HOTKEY => {
+                    // Without a terminal, one key press is enough to open it and start.
+                    if !link::toggle_logging() {
+                        launch_debug_terminal_minimized(true);
                     }
                 }
-            });
+                id => STATE.with(|s| {
+                    if let Some(st) = s.borrow_mut().as_mut() {
+                        if id == ID_PAUSE_HOTKEY {
+                            toggle_pause(hwnd, st, true);
+                        } else {
+                            do_save(hwnd, st);
+                        }
+                    }
+                }),
+            }
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
@@ -740,8 +768,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DESTROY => {
-            let _ = UnregisterHotKey(Some(hwnd), ID_HOTKEY);
-            let _ = UnregisterHotKey(Some(hwnd), ID_PAUSE_HOTKEY);
+            unregister_hotkeys(hwnd);
             let nid = tray_data(hwnd);
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             STATE.with(|s| {
@@ -806,8 +833,7 @@ pub fn run(autostart: bool) {
         tray_add(hwnd);
         let mut st = State {
             cfg_mtime: cfg_mtime(),
-            hotkey_ok: true,
-            pause_hotkey_ok: true,
+            refused_hotkeys: Vec::new(),
             debug: DebugReports::default(),
             cfg,
             pipeline: None,

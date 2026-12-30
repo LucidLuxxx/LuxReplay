@@ -72,6 +72,7 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 | Monitor | One numbered button per connected monitor, in the same order as Windows' Display settings. Hover a number to see that monitor's name. |
 | Save hotkey | Click the box, then press the key combination you want. |
 | Pause hotkey | Optional. Pauses and resumes recording from the keyboard, even in a game (you hear a beep). Empty by default; click to set one, **Clear** to remove it. |
+| Debugging hotkeys | Optional. **Open debug terminal** opens it minimized, **Start / stop logging** controls it from inside a game. See [below](#debug-terminal). Empty by default. |
 | Save folder | Where clips are written, `LuxReplay-Clips` in your Videos folder by default. Type a path or press **Browse...** to pick a folder. |
 | Audio | Record game/desktop sound, and optionally your default microphone (off by default). |
 | Mic track | **Mixed with desktop sound** (default): one track, heard in every player. **Separate audio track**: desktop sound is track 1 and your microphone track 2, so you can adjust or mute your voice in a video editor. Most players, websites and chat apps only play track 1. Not available for FLV. |
@@ -81,7 +82,7 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 | Startup | Start LuxReplay when you sign in or unlock your PC (creates a Task Scheduler task; unticking removes it). |
 | CPU priority | Normal by default. Choose Idle or Below normal to favor other apps, or Above normal or High to favor the recorder under CPU-heavy load. Applied within a couple of seconds. |
 | GPU priority | Normal by default. Lower levels favor a GPU-heavy game; higher levels favor recording when the GPU is busy. Capture restarts automatically when you change it. |
-| Feedback | Beep when a clip is saved or when recording is paused / resumed. |
+| Feedback | Beep when a clip is saved, when recording is paused / resumed, and when a hotkey opens the debug terminal or starts / stops logging. |
 | Tips | When you change a setting, a pop-up explains it and offers suggestions that go well with it. On by default. |
 
 **Defaults** resets only the settings on the page you are looking at. Nothing is saved until you press **Apply**.
@@ -97,12 +98,19 @@ and what it costs your PC:
   Windows), and after about 15 seconds how the figures moved compared with before.
 - **Problems** such as lost frames, a full memory limit or a microphone that isn't delivering, and all log messages.
 
-Press **Q** to stop (or just close the window). You can then save a report to `LuxReplay-Reports` in your Documents folder and
+**While you play:** set the two debugging hotkeys under **Settings > Hotkeys**, and you never have to leave the game.
+
+1. Press **Start / stop logging**. If the terminal isn't open yet, it opens minimized and starts right away. (**Open debug terminal**
+   opens it minimized without starting.) You hear a beep.
+2. Press **Start / stop logging** again to stop. You hear a different beep. Pressing it once more continues the same report.
+3. After the game, click the terminal in the taskbar to see the results and decide whether to save them.
+
+In the window itself, **S** starts and **Q** stops logging (or just close the window). You can then save a report to `LuxReplay-Reports` in your Documents folder and
 upload it to an AI of your choice, such as ChatGPT or Claude, for a summary and suggested settings: the file begins with
 instructions for the AI. It holds your settings, hardware and measurements, but no video or sound, and the name of your
 user folder is removed. LuxReplay never uploads anything itself.
 
-LuxReplay only measures and reports while the terminal is open. When it is closed, nothing of this runs.
+LuxReplay only measures and reports while logging is on. The rest of the time, nothing of this runs.
 
 ### Tray menu
 

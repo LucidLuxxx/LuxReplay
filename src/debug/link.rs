@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Mutex;
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{GetLastError, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, SECURITY_IDENTIFICATION};
 use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
+use windows::Win32::System::Threading::{CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Msg {
@@ -196,7 +197,33 @@ pub fn lost() -> u32 {
     LOST.load(Ordering::Relaxed)
 }
 
+fn toggle_event_name() -> HSTRING {
+    crate::app::instance_name("Local\\LuxReplayDebugToggle")
+}
+
+/// Let the open terminal start or stop logging. False when there is none.
+pub fn toggle_logging() -> bool {
+    unsafe {
+        let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, &toggle_event_name()) else { return false };
+        let done = SetEvent(event).is_ok();
+        let _ = CloseHandle(event);
+        done
+    }
+}
+
 // ---- terminal side ------------------------------------------------------------------------------
+
+/// Calls `f` each time the recorder wants logging started or stopped (`toggle_logging`).
+pub fn on_toggle(f: impl Fn() + Send + 'static) {
+    // Created before the thread starts, so that no key press is missed.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, &toggle_event_name()) }) else { return };
+    let event = event.0 as usize; // stays open until the process ends
+    std::thread::spawn(move || {
+        while unsafe { WaitForSingleObject(HANDLE(event as *mut _), INFINITE) } == WAIT_OBJECT_0 {
+            f();
+        }
+    });
+}
 
 /// The pipe of this terminal, before the recorder has connected.
 pub struct Listener(File);
@@ -225,7 +252,7 @@ impl Listener {
     /// Waits until the recorder connects.
     pub fn accept(self) -> Result<File, String> {
         use std::os::windows::io::AsRawHandle;
-        let h = windows::Win32::Foundation::HANDLE(self.0.as_raw_handle());
+        let h = HANDLE(self.0.as_raw_handle());
         unsafe {
             if let Err(e) = ConnectNamedPipe(h, None) {
                 if GetLastError() != ERROR_PIPE_CONNECTED && e.code() != ERROR_PIPE_CONNECTED.to_hresult() {

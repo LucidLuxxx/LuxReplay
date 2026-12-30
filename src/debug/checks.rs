@@ -9,7 +9,7 @@ use crate::util::fmt_mmss;
 use Verdict::{Note, Ok as Good, Problem};
 
 /// (key in config.toml, name in the Settings window)
-const NAMES: [(&str, &str); 37] = [
+const NAMES: [(&str, &str); 39] = [
     ("resolution", "Resolution"),
     ("fps", "Frame rate"),
     ("record_format", "Recording format"),
@@ -36,6 +36,8 @@ const NAMES: [(&str, &str); 37] = [
     ("replay_seconds", "Replay length"),
     ("hotkey", "Save hotkey"),
     ("pause_hotkey", "Pause hotkey"),
+    ("debug_open_hotkey", "Open debug terminal hotkey"),
+    ("debug_toggle_hotkey", "Start / stop logging hotkey"),
     ("save_dir", "Save folder"),
     ("monitor", "Monitor"),
     ("capture_audio", "Desktop sound"),
@@ -111,8 +113,8 @@ pub struct State<'a> {
     pub recording: Option<(&'a Running, &'a Rec)>,
     /// Measured over the last second.
     pub rates: Option<Rates>,
-    pub hotkey_ok: bool,
-    pub pause_hotkey_ok: bool,
+    /// Keys (in config.toml) of the hotkeys Windows didn't accept.
+    pub refused_hotkeys: &'a [&'static str],
     /// As reported by Windows.
     pub cpu_priority: Option<CpuPriority>,
     pub gpu_priority: Option<GpuPriority>,
@@ -162,9 +164,10 @@ fn check_one(key: &str, cfg: &Config, st: &State) -> Answer {
     // Settings that have nothing to do with a running recording.
     match key {
         "cpu_priority" => return priority(st.cpu_priority.map(|p| (p == cfg.cpu_priority, p.label()))),
-        "hotkey" => return hotkey(&cfg.hotkey, st.hotkey_ok),
-        "pause_hotkey" if cfg.pause_hotkey.is_empty() => return say(Good, "removed"),
-        "pause_hotkey" => return hotkey(&cfg.pause_hotkey, st.pause_hotkey_ok),
+        "hotkey" | "pause_hotkey" | "debug_open_hotkey" | "debug_toggle_hotkey" => {
+            let keys = value(cfg, key);
+            return if keys == "none" { say(Good, "removed") } else { hotkey(&keys, !st.refused_hotkeys.contains(&key)) };
+        }
         "save_dir" => return save_dir(&cfg.save_dir),
         "file_prefix" => {
             let next = crate::util::local_now().file_stem(&cfg.file_prefix);
@@ -347,8 +350,7 @@ mod tests {
             error: None,
             recording: Some((run, rec)),
             rates: rates(60.0),
-            hotkey_ok: true,
-            pause_hotkey_ok: true,
+            refused_hotkeys: &[],
             cpu_priority: Some(CpuPriority::Normal),
             gpu_priority: Some(GpuPriority::Normal),
         }
@@ -402,8 +404,11 @@ mod tests {
         let mut st = state(&run, &rec);
         st.rates = rates(40.0);
         assert_eq!((verdict("fps", &cfg, &st), recording(&cfg, &st).0), (Problem, Problem));
-        st.hotkey_ok = false;
+        st.refused_hotkeys = &["hotkey", "debug_toggle_hotkey"];
         assert_eq!(verdict("hotkey", &cfg, &st), Problem);
+        assert_eq!(verdict("debug_toggle_hotkey", &cfg, &st), Good, "none was set, so none was refused");
+        let toggle = Config { debug_toggle_hotkey: "Alt+F7".into(), ..cfg.clone() };
+        assert_eq!(verdict("debug_toggle_hotkey", &toggle, &st), Problem);
         let high = Config { cpu_priority: CpuPriority::High, ..cfg.clone() };
         assert_eq!(verdict("cpu_priority", &high, &st), Problem);
         let mic = Config { capture_mic: true, ..cfg.clone() };

@@ -130,6 +130,8 @@ fn reset_page(cfg: &mut Config, page: Page, encoder: EncoderSettings) {
         Page::Hotkeys => {
             cfg.hotkey = d.hotkey;
             cfg.pause_hotkey = d.pause_hotkey;
+            cfg.debug_open_hotkey = d.debug_open_hotkey;
+            cfg.debug_toggle_hotkey = d.debug_toggle_hotkey;
         }
         Page::General => {
             cfg.notify_sound = d.notify_sound;
@@ -147,6 +149,30 @@ const SEPARATE_MIC: &str = "Separate audio track";
 enum HotkeyTarget {
     Save,
     Pause,
+    DebugOpen,
+    DebugToggle,
+}
+
+impl HotkeyTarget {
+    const ALL: [HotkeyTarget; 4] = [HotkeyTarget::Save, HotkeyTarget::Pause, HotkeyTarget::DebugOpen, HotkeyTarget::DebugToggle];
+
+    fn keys(self, cfg: &mut Config) -> &mut String {
+        match self {
+            HotkeyTarget::Save => &mut cfg.hotkey,
+            HotkeyTarget::Pause => &mut cfg.pause_hotkey,
+            HotkeyTarget::DebugOpen => &mut cfg.debug_open_hotkey,
+            HotkeyTarget::DebugToggle => &mut cfg.debug_toggle_hotkey,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            HotkeyTarget::Save => "Save clip",
+            HotkeyTarget::Pause => "Pause / resume",
+            HotkeyTarget::DebugOpen => "Open debug terminal",
+            HotkeyTarget::DebugToggle => "Start / stop logging",
+        }
+    }
 }
 
 struct Settings {
@@ -378,17 +404,11 @@ impl Settings {
                 match hotkey::parse(&parts.join("+")) {
                     Some(h) if hotkey::is_acceptable(h) => {
                         let combo = hotkey::format(h);
-                        let (other, used_for) = match target {
-                            HotkeyTarget::Save => (&self.cfg.pause_hotkey, "pausing"),
-                            HotkeyTarget::Pause => (&self.cfg.hotkey, "saving"),
-                        };
-                        if combo.eq_ignore_ascii_case(other) {
-                            self.hotkey_msg = format!("{combo} is already used for {used_for}.");
+                        let used = HotkeyTarget::ALL.into_iter().find(|&t| t != target && t.keys(&mut self.cfg).eq_ignore_ascii_case(&combo));
+                        if let Some(other) = used {
+                            self.hotkey_msg = format!("{combo} is already used for \"{}\".", other.label());
                         } else {
-                            match target {
-                                HotkeyTarget::Save => self.cfg.hotkey = combo,
-                                HotkeyTarget::Pause => self.cfg.pause_hotkey = combo,
-                            }
+                            *target.keys(&mut self.cfg) = combo;
                             self.hotkey_msg.clear();
                         }
                     }
@@ -650,33 +670,44 @@ impl Settings {
 
     fn hotkeys_page(&mut self, ui: &mut egui::Ui) {
         card(ui, "Hotkeys", |ui| {
-            for (target, label, tip) in [
-                (HotkeyTarget::Save, "Save clip", "Writes the replay buffer to a file."),
-                (HotkeyTarget::Pause, "Pause / resume", "Optional. You hear a beep (if sounds are on)."),
-            ] {
-                row(ui, label, tip, |ui| {
-                    let current = if target == HotkeyTarget::Save { &self.cfg.hotkey } else { &self.cfg.pause_hotkey };
-                    let text = if self.capturing_hotkey == Some(target) {
-                        "Press the keys... (Esc cancels)".to_string()
-                    } else if current.is_empty() {
-                        "None - click to set".to_string()
-                    } else {
-                        current.clone()
-                    };
-                    if ui.add_sized([230.0, 28.0], egui::Button::new(text)).clicked() {
-                        self.capturing_hotkey = Some(target);
-                        self.hotkey_msg.clear();
-                    }
-                    if target == HotkeyTarget::Pause && !self.cfg.pause_hotkey.is_empty() && ui.button("Clear").clicked() {
-                        self.cfg.pause_hotkey.clear();
-                        self.hotkey_msg.clear();
-                    }
-                });
-            }
-            if !self.hotkey_msg.is_empty() {
-                ui.colored_label(warn_color(ui), &self.hotkey_msg);
-            }
+            self.hotkey_rows(ui, &[
+                (HotkeyTarget::Save, "Writes the replay buffer to a file."),
+                (HotkeyTarget::Pause, "Optional. You hear a beep (if sounds are on)."),
+            ]);
         });
+        card(ui, "Debugging", |ui| {
+            self.hotkey_rows(ui, &[
+                (HotkeyTarget::DebugOpen, "Optional. Opens it minimized and ready, without leaving your game."),
+                (HotkeyTarget::DebugToggle, "Optional. Also opens the terminal if it isn't open yet."),
+            ]);
+            hint(ui, "You hear a beep when logging starts or stops (if sounds are on). After your game, open the terminal from the taskbar to look at the results and save a report.");
+        });
+        if !self.hotkey_msg.is_empty() {
+            ui.colored_label(warn_color(ui), &self.hotkey_msg);
+        }
+    }
+
+    fn hotkey_rows(&mut self, ui: &mut egui::Ui, rows: &[(HotkeyTarget, &str)]) {
+        for &(target, tip) in rows {
+            row(ui, target.label(), tip, |ui| {
+                let current = target.keys(&mut self.cfg);
+                let text = if self.capturing_hotkey == Some(target) {
+                    "Press the keys... (Esc cancels)".to_string()
+                } else if current.is_empty() {
+                    "None - click to set".to_string()
+                } else {
+                    current.clone()
+                };
+                if ui.add_sized([230.0, 28.0], egui::Button::new(text)).clicked() {
+                    self.capturing_hotkey = Some(target);
+                    self.hotkey_msg.clear();
+                }
+                if target != HotkeyTarget::Save && !target.keys(&mut self.cfg).is_empty() && ui.button("Clear").clicked() {
+                    target.keys(&mut self.cfg).clear();
+                    self.hotkey_msg.clear();
+                }
+            });
+        }
     }
 
     fn general_page(&mut self, ui: &mut egui::Ui) {
@@ -688,7 +719,7 @@ impl Settings {
                 ui.colored_label(warn_color(ui), "The startup entry points to a different copy of LuxReplay. Apply to update it.");
             }
             row(ui, "Feedback", "", |ui| {
-                ui.checkbox(&mut self.cfg.notify_sound, "Beep when a clip is saved or recording is paused");
+                ui.checkbox(&mut self.cfg.notify_sound, "Beep when a clip is saved, or a hotkey pauses recording or starts debug logging");
             });
             row(ui, "Tips", "", |ui| {
                 ui.checkbox(&mut self.cfg.show_tips, "Explain settings when I change them");
@@ -1044,6 +1075,8 @@ mod tests {
             replay_seconds: 10,
             hotkey: "Alt+F9".into(),
             pause_hotkey: "Alt+F8".into(),
+            debug_open_hotkey: "Alt+F7".into(),
+            debug_toggle_hotkey: "Alt+F6".into(),
             save_dir: "X:\\clips".into(),
             monitor: 2,
             capture_audio: false,
