@@ -122,6 +122,7 @@ fn reset_page(cfg: &mut Config, page: Page, encoder: EncoderSettings) {
         Page::Audio => {
             cfg.capture_audio = d.capture_audio;
             cfg.capture_mic = d.capture_mic;
+            cfg.separate_mic_track = d.separate_mic_track;
             cfg.mic_boost_percent = d.mic_boost_percent;
             cfg.audio_encoder = d.audio_encoder;
             cfg.audio_bitrate_kbps = d.audio_bitrate_kbps;
@@ -138,6 +139,9 @@ fn reset_page(cfg: &mut Config, page: Page, encoder: EncoderSettings) {
         }
     }
 }
+
+const MIXED_MIC: &str = "Mixed with desktop sound";
+const SEPARATE_MIC: &str = "Separate audio track";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HotkeyTarget {
@@ -579,9 +583,24 @@ impl Settings {
             });
             if self.has_mic && self.cfg.capture_audio {
                 row(ui, "Microphone", "", |ui| {
-                    ui.checkbox(&mut self.cfg.capture_mic, "Mix in my microphone (same track)");
+                    ui.checkbox(&mut self.cfg.capture_mic, "Record my microphone");
                 });
                 if self.cfg.capture_mic {
+                    let possible = self.cfg.record_format.supports_two_audio_tracks();
+                    row(ui, "Mic track", "Mixed: one track with everything, heard in every player.\nSeparate: desktop sound is track 1, your microphone track 2.", |ui| {
+                        ui.add_enabled_ui(possible, |ui| {
+                            let selected = if self.cfg.mic_on_own_track() { SEPARATE_MIC } else { MIXED_MIC };
+                            combo(ui, "mictrack", selected, |ui| {
+                                ui.selectable_value(&mut self.cfg.separate_mic_track, false, MIXED_MIC);
+                                ui.selectable_value(&mut self.cfg.separate_mic_track, true, SEPARATE_MIC);
+                            });
+                        });
+                    });
+                    if !possible {
+                        hint(ui, &format!("{} can't hold a separate microphone track. Choose another recording format to use one.", self.cfg.record_format.label()));
+                    } else if self.cfg.separate_mic_track {
+                        hint(ui, "For editing. Most players, websites and chat apps only play the first track, so your voice isn't heard there.");
+                    }
                     row(ui, "Mic level", "100% = exactly the level Windows gives LuxReplay.\nOnly your clips change; Discord and Windows keep their own mic volume.", |ui| {
                         fit_slider(ui);
                         ui.add(egui::Slider::new(&mut self.cfg.mic_boost_percent, 0..=MAX_MIC_BOOST).suffix("%").step_by(5.0));
@@ -605,7 +624,8 @@ impl Settings {
                 });
             });
             if self.cfg.audio_encoder.has_bitrate() {
-                row(ui, "Audio bitrate", "", |ui| {
+                let tip = if self.cfg.mic_on_own_track() { "For each of the two audio tracks." } else { "" };
+                row(ui, "Audio bitrate", tip, |ui| {
                     combo(ui, "abr", &format!("{} Kbps", self.cfg.audio_bitrate_kbps), |ui| {
                         for b in AUDIO_BITRATES {
                             ui.selectable_value(&mut self.cfg.audio_bitrate_kbps, b, format!("{b} Kbps"));
@@ -1017,6 +1037,7 @@ mod tests {
             monitor: 2,
             capture_audio: false,
             capture_mic: true,
+            separate_mic_track: true,
             capture_cursor: false,
             notify_sound: false,
             hdr_to_sdr: false,

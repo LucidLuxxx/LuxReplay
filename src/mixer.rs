@@ -1,5 +1,5 @@
 //! Clock-driven mixing of the desktop-audio lane and the microphone lane into one 48 kHz
-//! stereo float stream. Platform independent (and unit tested), the WASAPI glue lives in audio.rs.
+//! stereo float stream, or two in step with each other. Platform independent (and unit tested), the WASAPI glue lives in audio.rs.
 //!
 //! Each lane is a sparse timeline of stereo samples. Packets are placed at their
 //! capture timestamp, anything missing is silence, and the mixer emits fixed 1024-frame
@@ -123,15 +123,32 @@ impl Mixer {
 
     /// The next 1024 frames (interleaved, within -1.0..=1.0) if the clock has reached them.
     pub fn next_chunk(&mut self, target: i64) -> Option<(i64, Vec<f32>)> {
+        let (start, a, b) = self.pop(target)?;
+        Some((start, a.iter().zip(&b).map(|(x, y)| (x + y).clamp(-1.0, 1.0)).collect()))
+    }
+
+    /// Like `next_chunk`, but desktop and microphone stay apart: (start, desktop, microphone).
+    pub fn next_separate(&mut self, target: i64) -> Option<(i64, Vec<f32>, Vec<f32>)> {
+        let (start, mut a, mut b) = self.pop(target)?;
+        for v in a.iter_mut().chain(&mut b) {
+            *v = v.clamp(-1.0, 1.0);
+        }
+        Some((start, a, b))
+    }
+
+    /// The next chunk of both lanes, with the microphone gain applied.
+    fn pop(&mut self, target: i64) -> Option<(i64, Vec<f32>, Vec<f32>)> {
         if self.out_pos + CHUNK > target {
             return None;
         }
         let a = self.desktop.pop(CHUNK as usize);
-        let b = self.mic.pop(CHUNK as usize);
+        let mut b = self.mic.pop(CHUNK as usize);
+        for v in &mut b {
+            *v = boost(*v, self.mic_gain);
+        }
         let start = self.out_pos;
         self.out_pos += CHUNK;
-        let mixed = a.iter().zip(&b).map(|(x, y)| (x + boost(*y, self.mic_gain)).clamp(-1.0, 1.0)).collect();
-        Some((start, mixed))
+        Some((start, a, b))
     }
 
     /// Jump the output position forward (after a long stall such as system sleep).
@@ -175,6 +192,24 @@ mod tests {
         assert_eq!(start, 0);
         assert_eq!(bytes.len(), 1024 * 2);
         assert!(samples(&bytes).iter().all(|&s| s == 1500));
+    }
+
+    #[test]
+    fn separate_tracks_do_not_leak_into_each_other() {
+        let mut m = Mixer::new();
+        m.set_mic_gain(2.0);
+        feed(&mut m, Src::Desktop, 0, 2048, 1000);
+        feed(&mut m, Src::Mic, 0, 1024, 500);
+        assert!(m.next_separate(1023).is_none());
+        let (start, desktop, mic) = m.next_separate(1 << 20).unwrap();
+        assert_eq!((start, desktop.len(), mic.len()), (0, 2048, 2048));
+        assert!(samples(&desktop).iter().all(|&s| s == 1000));
+        assert!(samples(&mic).iter().all(|&s| s == 1000)); // 500 x 2
+        // the microphone stops delivering: its track goes on as silence, in step with the other
+        let (start, desktop, mic) = m.next_separate(1 << 20).unwrap();
+        assert_eq!((start, desktop.len(), mic.len()), (1024, 2048, 2048));
+        assert!(samples(&desktop).iter().all(|&s| s == 1000));
+        assert!(samples(&mic).iter().all(|&s| s == 0));
     }
 
     #[test]

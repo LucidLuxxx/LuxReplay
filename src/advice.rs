@@ -27,6 +27,7 @@ pub enum Topic {
     Lookahead,
     BFrames,
     AudioSources,
+    MicTrack,
     MicLevel,
     AudioEncoder,
     AudioBitrate,
@@ -82,6 +83,7 @@ pub fn changed(old: &Config, new: &Config) -> Option<Topic> {
         (old.lookahead != new.lookahead, Topic::Lookahead),
         (old.b_frames != new.b_frames, Topic::BFrames),
         (old.capture_audio != new.capture_audio || old.capture_mic != new.capture_mic, Topic::AudioSources),
+        (old.separate_mic_track != new.separate_mic_track, Topic::MicTrack),
         (old.mic_boost_percent != new.mic_boost_percent, Topic::MicLevel),
         (old.audio_encoder != new.audio_encoder, Topic::AudioEncoder),
         (old.audio_bitrate_kbps != new.audio_bitrate_kbps, Topic::AudioBitrate),
@@ -297,9 +299,16 @@ impl Advisor<'_> {
                     self.warn("Clips will have no sound at all, and that includes your microphone.");
                     self.offer("Record sound", |c| c.capture_audio = true);
                 } else if cfg.capture_mic {
-                    self.say("Your voice is recorded together with the game and can't be separated later. Use headphones, or the microphone picks up the game a second time.");
+                    self.mic_track();
+                    self.say("Use headphones, or the microphone picks up the game a second time.");
                 }
                 "Sound"
+            }
+            Topic::MicTrack => {
+                if cfg.capture_audio && cfg.capture_mic {
+                    self.mic_track();
+                }
+                "Mic track"
             }
             Topic::MicLevel => {
                 match cfg.mic_boost_percent {
@@ -353,6 +362,20 @@ impl Advisor<'_> {
                     self.offer("Use Normal", |c| c.gpu_priority = GpuPriority::Normal);
                 }
                 "GPU priority"
+            }
+        }
+    }
+
+    /// Is the voice mixed into the game sound or not, and what does that mean?
+    fn mic_track(&mut self) {
+        if self.cfg.mic_on_own_track() {
+            self.say("Your voice gets an audio track of its own, so you can change its volume or mute it in a video editor.");
+            self.say("Most players, websites and chat apps only play the first track, which is the desktop sound. If you share clips without editing them, mix your voice in instead.");
+            self.offer("Mix into one track", |c| c.separate_mic_track = false);
+        } else {
+            self.say("Your voice is mixed into the desktop sound. It is heard in every player, but can't be separated later.");
+            if self.cfg.record_format.supports_two_audio_tracks() {
+                self.offer("Use a separate track", |c| c.separate_mic_track = true);
             }
         }
     }
@@ -434,6 +457,10 @@ impl Advisor<'_> {
             Flv => self.say("FLV is an old streaming format that few programs still open."),
             MpegTs => self.say("MPEG-TS is made for broadcasting. Few programs outside of video players open it."),
             Hls => self.warn("HLS saves many small files per clip instead of one. It is meant for web servers."),
+        }
+        let cfg = self.cfg;
+        if cfg.capture_audio && cfg.capture_mic && cfg.separate_mic_track && !cfg.mic_on_own_track() {
+            self.warn("This format can't hold a separate microphone track, so your voice is mixed into the desktop sound.");
         }
         self.offer("Use Hybrid MP4", |c| c.record_format = HybridMp4);
     }
@@ -517,7 +544,7 @@ mod tests {
         Pc { native: (2560, 1440), ram_mb: 32_768, encoders: Enc::ALL.to_vec(), best_encoder: Enc::NvencH264 }
     }
 
-    const TOPICS: [Topic; 24] = [
+    const TOPICS: [Topic; 25] = [
         Topic::ReplayLength,
         Topic::Memory,
         Topic::Picture,
@@ -537,6 +564,7 @@ mod tests {
         Topic::Lookahead,
         Topic::BFrames,
         Topic::AudioSources,
+        Topic::MicTrack,
         Topic::MicLevel,
         Topic::AudioEncoder,
         Topic::AudioBitrate,
@@ -607,6 +635,21 @@ mod tests {
         assert_eq!(changed(&old, &new), Some(Topic::VideoEncoder));
         let t = tip(Topic::VideoEncoder, &new, &pc()).unwrap();
         assert!(t.warning && t.fixes[0].cfg.video_encoder == Enc::NvencH264);
+    }
+
+    #[test]
+    fn the_mic_track_tip_matches_what_is_recorded() {
+        let mixed = Config { capture_mic: true, ..Config::default() };
+        let t = tip(Topic::MicTrack, &mixed, &pc()).unwrap();
+        let separate = t.fixes[0].cfg.clone();
+        assert!(separate.mic_on_own_track());
+        assert_eq!(changed(&mixed, &separate), Some(Topic::MicTrack));
+        assert_eq!(tip(Topic::MicTrack, &separate, &pc()).unwrap().fixes[0].cfg, mixed);
+        // FLV can't do it: say so, and don't offer it
+        let flv = Config { record_format: RecordFormat::Flv, ..separate };
+        assert!(tip(Topic::Format, &flv, &pc()).unwrap().warning);
+        assert!(tip(Topic::MicTrack, &flv, &pc()).unwrap().fixes.is_empty());
+        assert!(tip(Topic::MicTrack, &Config::default(), &pc()).is_none());
     }
 
     #[test]

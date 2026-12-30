@@ -175,8 +175,11 @@ pub struct Config {
     /// Windows' display order). A number that no longer exists falls back to the primary monitor.
     pub monitor: u32,
     pub capture_audio: bool,
-    /// Mix the default microphone into the same audio track (needs capture_audio).
+    /// Record the default microphone too (needs capture_audio).
     pub capture_mic: bool,
+    /// Give the microphone an audio track of its own instead of mixing it into the desktop sound.
+    /// Ignored while the recording format can't hold two tracks; see `mic_on_own_track`.
+    pub separate_mic_track: bool,
     pub capture_cursor: bool,
     pub notify_sound: bool,
     /// When the monitor is in HDR mode, tone-map to SDR for the clip (like OBS "Force SDR").
@@ -254,6 +257,7 @@ impl Default for Config {
             monitor: 0,
             capture_audio: true,
             capture_mic: false, // nobody should find their voice in a clip by surprise
+            separate_mic_track: false, // most players only play the first track
             capture_cursor: true, // games that aim with the mouse hide it themselves
             notify_sound: true,
             hdr_to_sdr: true,
@@ -502,9 +506,16 @@ impl Config {
         }
     }
 
+    /// Do clips really get a second audio track with the microphone?
+    pub fn mic_on_own_track(&self) -> bool {
+        self.capture_audio && self.capture_mic && self.separate_mic_track && self.record_format.supports_two_audio_tracks()
+    }
+
+    /// All audio tracks together.
     pub fn audio_bps(&self) -> u64 {
         if self.capture_audio {
-            self.audio_encoder.bits_per_second(self.audio_bitrate_kbps)
+            let tracks = if self.mic_on_own_track() { 2 } else { 1 };
+            self.audio_encoder.bits_per_second(self.audio_bitrate_kbps) * tracks
         } else {
             0
         }
@@ -548,7 +559,8 @@ impl Config {
     }
 
     /// Does switching from `old` to `self` require rebuilding the capture pipeline?
-    /// (Hotkeys, save folder, file format, length and memory limit can change live.)
+    /// (Hotkeys, save folder, length and memory limit can change live, and so can the file format unless
+    /// it changes the number of audio tracks.)
     pub fn needs_restart(&self, old: &Config) -> bool {
         self.resolution != old.resolution
             || self.fps != old.fps
@@ -558,6 +570,7 @@ impl Config {
             || self.monitor != old.monitor
             || self.capture_audio != old.capture_audio
             || self.capture_mic != old.capture_mic
+            || self.mic_on_own_track() != old.mic_on_own_track()
             || self.capture_cursor != old.capture_cursor
             || self.hdr_to_sdr != old.hdr_to_sdr
             || self.hdr_paper_white_nits != old.hdr_paper_white_nits
@@ -597,6 +610,22 @@ mod tests {
         let mut wild = Config { mic_boost_percent: 9999, ..Config::default() };
         wild.sanitize();
         assert_eq!(wild.mic_boost_percent, MAX_MIC_BOOST);
+    }
+
+    #[test]
+    fn a_separate_mic_track_counts_only_when_it_is_really_recorded() {
+        let mixed = Config { capture_mic: true, ..Config::default() };
+        let separate = Config { separate_mic_track: true, ..mixed.clone() };
+        assert!(!mixed.mic_on_own_track() && separate.mic_on_own_track());
+        assert_eq!(separate.audio_bps(), 2 * mixed.audio_bps());
+        assert!(separate.needs_restart(&mixed));
+        // FLV holds one track: the choice is kept, but the microphone is mixed in
+        let flv = Config { record_format: RecordFormat::Flv, ..separate.clone() };
+        assert!(flv.separate_mic_track && !flv.mic_on_own_track());
+        assert!(flv.needs_restart(&separate));
+        // without a microphone the option changes nothing
+        let off = Config { separate_mic_track: true, ..Config::default() };
+        assert!(!off.mic_on_own_track() && !off.needs_restart(&Config::default()));
     }
 
     #[test]

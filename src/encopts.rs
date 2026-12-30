@@ -107,6 +107,12 @@ impl RecordFormat {
         }
     }
 
+    /// Can the microphone get an audio track of its own? FFmpeg can write a second track into FLV too,
+    /// but hardly any program finds it there.
+    pub fn supports_two_audio_tracks(self) -> bool {
+        self != RecordFormat::Flv
+    }
+
     pub fn supports_audio(self, enc: AudioEncoder) -> bool {
         use AudioEncoder::*;
         match self {

@@ -183,10 +183,15 @@ pub fn now_hns() -> i64 {
 
 fn run_session(shared: &Shared, stop: &AtomicBool) -> Result<(), String> {
     unsafe {
-        let mut enc = AudioEnc::open(shared.audio_encoder, MIX_RATE as u32, shared.audio_kbps)?;
-        *shared.audio_params.lock().unwrap() = Some(enc.params()?);
+        let mut encoders = Vec::new();
+        for track in &shared.audio {
+            let enc = AudioEnc::open(shared.audio_encoder, MIX_RATE as u32, shared.audio_kbps)?;
+            *track.params.lock().unwrap() = Some(enc.params()?);
+            encoders.push(enc);
+        }
+        let separate = encoders.len() > 1;
         let desktop = Source::open(true).map_err(|e| e.to_string())?;
-        crate::log!("audio: loopback capture running, {} ready", shared.audio_encoder.label());
+        crate::log!("audio: loopback capture running, {} ready, {} track(s)", shared.audio_encoder.label(), encoders.len());
         shared.audio_ok.store(true, Ordering::Relaxed);
 
         // The microphone is optional: if it can't be opened (no mic, or Windows' microphone
@@ -242,21 +247,32 @@ fn run_session(shared: &Shared, stop: &AtomicBool) -> Result<(), String> {
             if target - mixer.out_pos() > 60 * MIX_RATE {
                 // The PC was asleep or the thread was starved for a minute: don't fill the hole,
                 // just start a fresh stretch (the old audio is stale by now anyway).
-                shared.audio.lock().unwrap().clear();
+                for track in &shared.audio {
+                    track.ring.lock().unwrap().clear();
+                }
                 mixer.skip_to(target);
             }
-            while let Some((start, pcm)) = mixer.next_chunk(target) {
-                enc.encode(&pcm, start, |e| {
-                    packets += 1;
-                    let pts = base + e.pts * HNS / MIX_RATE;
-                    shared.audio.lock().unwrap().push(Packet {
-                        pts,
-                        dts: pts,
-                        duration: e.duration,
-                        data: Bytes::copy_from_slice(e.data),
-                        key: true,
-                    });
-                })?;
+            loop {
+                // One buffer per track, in the order of `shared.audio`.
+                let next = if separate {
+                    mixer.next_separate(target).map(|(start, desktop, mic)| (start, vec![desktop, mic]))
+                } else {
+                    mixer.next_chunk(target).map(|(start, mixed)| (start, vec![mixed]))
+                };
+                let Some((start, buffers)) = next else { break };
+                for ((enc, track), pcm) in encoders.iter_mut().zip(&shared.audio).zip(&buffers) {
+                    enc.encode(pcm, start, |e| {
+                        packets += 1;
+                        let pts = base + e.pts * HNS / MIX_RATE;
+                        track.ring.lock().unwrap().push(Packet {
+                            pts,
+                            dts: pts,
+                            duration: e.duration,
+                            data: Bytes::copy_from_slice(e.data),
+                            key: true,
+                        });
+                    })?;
+                }
             }
         }
         desktop.stop();

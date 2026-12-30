@@ -443,7 +443,7 @@ int lux_check_option(const char *codec, const char *key, const char *value) {
 typedef struct LuxMux {
     AVFormatContext *fmt;
     AVPacket *pkt;
-    AVRational tb[2];
+    AVRational tb[3];
     int header_done;
     int inline_headers; // MPEG-TS has no global header: repeat it in front of every keyframe
 } LuxMux;
@@ -471,8 +471,14 @@ int lux_mux_close(LuxMux *m, char *err, int errlen) {
     return r;
 }
 
+typedef struct LuxAudio {
+    const AVCodecParameters *par;
+    const char *title; // shown by editors and players that name tracks; may be NULL
+} LuxAudio;
+
+// At most two audio tracks. Players that play only one take the first.
 LuxMux *lux_mux_open(const char *path, const char *format, const AVCodecParameters *video, int fps,
-                     const AVCodecParameters *audio, const LuxKV *opts, int nopts, char *err, int errlen) {
+                     const LuxAudio *audio, int naudio, const LuxKV *opts, int nopts, char *err, int errlen) {
     clear_error();
     char ignored[8];
     AVDictionary *d = NULL;
@@ -480,8 +486,12 @@ LuxMux *lux_mux_open(const char *path, const char *format, const AVCodecParamete
     int r = m ? avformat_alloc_output_context2(&m->fmt, NULL, format, path) : AVERROR(ENOMEM);
     if (r >= 0 && !(m->pkt = av_packet_alloc()))
         r = AVERROR(ENOMEM);
-    const AVCodecParameters *par[2] = {video, audio};
-    for (int i = 0; i < 2 && r >= 0 && par[i]; i++) {
+    const AVCodecParameters *par[3] = {video};
+    if (r >= 0 && naudio > 2)
+        r = AVERROR(EINVAL);
+    for (int i = 0; i < naudio && r >= 0; i++)
+        par[i + 1] = audio[i].par;
+    for (int i = 0; i < 3 && r >= 0 && par[i]; i++) {
         AVStream *st = avformat_new_stream(m->fmt, NULL);
         if (!st) {
             r = AVERROR(ENOMEM);
@@ -491,6 +501,13 @@ LuxMux *lux_mux_open(const char *path, const char *format, const AVCodecParamete
         st->codecpar->codec_tag = 0;
         m->tb[i] = i ? (AVRational){1, par[i]->sample_rate} : (AVRational){1, fps};
         st->time_base = m->tb[i];
+        if (naudio > 1 && i < 2)
+            st->disposition |= AV_DISPOSITION_DEFAULT;
+        if (i && audio[i - 1].title) {
+            av_dict_set(&st->metadata, "title", audio[i - 1].title, 0);
+            if (!strcmp(format, "mp4") || !strcmp(format, "mov"))
+                av_dict_set(&st->metadata, "handler_name", audio[i - 1].title, 0);
+        }
         if (!i) {
             st->avg_frame_rate = st->r_frame_rate = (AVRational){fps, 1};
             // Apple and Windows players only recognise HEVC under this tag.

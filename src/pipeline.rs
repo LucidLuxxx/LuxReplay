@@ -97,12 +97,21 @@ impl Drop for MmcssGuard {
     }
 }
 
+/// One audio track of the clips.
+pub struct AudioTrack {
+    /// Its name in the file; None when it is the only one.
+    pub title: Option<&'static str>,
+    pub ring: Mutex<AudioRing>,
+    /// Known once the audio thread has opened its encoder.
+    pub params: Mutex<Option<Arc<CodecParams>>>,
+}
+
 pub struct Shared {
     pub video: Mutex<VideoRing>,
-    pub audio: Mutex<AudioRing>,
+    /// Everything mixed together, or desktop sound and microphone (in this order: many players
+    /// only play the first track).
+    pub audio: Vec<AudioTrack>,
     pub video_params: Arc<CodecParams>,
-    /// Known once the audio thread has opened its encoder.
-    pub audio_params: Mutex<Option<Arc<CodecParams>>>,
     pub audio_encoder: AudioEncoder,
     pub audio_kbps: u32,
     pub fps: u32,
@@ -119,7 +128,7 @@ pub struct Shared {
 pub struct SaveInfo {
     pub seconds: f64,
     pub bytes: u64,
-    /// Audio packets that went into the file (0 = the clip has no sound).
+    /// Audio packets of all tracks that went into the file (0 = the clip has no sound).
     pub audio_frames: usize,
     /// Whether audio recording is switched on in the settings.
     pub audio_wanted: bool,
@@ -161,11 +170,18 @@ impl Pipeline {
         crate::log!("pipeline: {} (capturing {}x{})", summary, src.native.0, src.native.1);
 
         let used = encoder.settings.clone();
+        let titles: &[Option<&str>] = if cfg.mic_on_own_track() { &[Some("Desktop"), Some("Microphone")] } else { &[None] };
         let shared = Arc::new(Shared {
             video: Mutex::new(VideoRing::new(cfg.replay_seconds, video_memory(cfg, (w, h), &used))),
-            audio: Mutex::new(AudioRing::new(cfg.replay_seconds, cfg.max_gop_secs())),
+            audio: titles
+                .iter()
+                .map(|&title| AudioTrack {
+                    title,
+                    ring: Mutex::new(AudioRing::new(cfg.replay_seconds, cfg.max_gop_secs())),
+                    params: Mutex::new(None),
+                })
+                .collect(),
             video_params: encoder.params.clone(),
-            audio_params: Mutex::new(None),
             audio_encoder: cfg.audio_encoder,
             audio_kbps: cfg.audio_bitrate_kbps,
             failure: Mutex::new(None),
@@ -236,7 +252,9 @@ impl Pipeline {
 
     pub fn set_limits(&self, cfg: &Config) {
         self.shared.video.lock().unwrap().set_limits(cfg.replay_seconds, video_memory(cfg, self.size, &self.used));
-        self.shared.audio.lock().unwrap().set_window(cfg.replay_seconds);
+        for track in &self.shared.audio {
+            track.ring.lock().unwrap().set_window(cfg.replay_seconds);
+        }
     }
 
     pub fn save(&self, secs: u32, format: RecordFormat, path: &Path) -> Result<SaveInfo, String> {
@@ -246,28 +264,33 @@ impl Pipeline {
             return Err("the buffer is still empty — try again in a few seconds".into());
         }
         let start = video[0].pts;
-        let audio = if self.shared.audio_enabled {
-            self.shared.audio.lock().unwrap().snapshot_from(start)
-        } else {
-            Vec::new()
-        };
-        let ap = self.shared.audio_params.lock().unwrap().clone();
+        // Tracks without any sound yet are left out.
+        let mut audio = Vec::new();
+        for track in &self.shared.audio {
+            let packets = track.ring.lock().unwrap().snapshot_from(start);
+            let params = track.params.lock().unwrap().clone();
+            if let Some(params) = params.filter(|_| !packets.is_empty()) {
+                audio.push((track.title, packets, params));
+            }
+        }
+        let audio_frames = audio.iter().map(|t| t.1.len()).sum();
         let seconds = (video.last().unwrap().pts - start) as f64 / HNS as f64;
         crate::log!(
-            "save: {} video packets [{} .. {}], {} audio frames [{} .. {}], audio enabled={}, audio running={}",
+            "save: {} video packets [{} .. {}], {} audio frames in {} track(s) [{} .. {}], audio enabled={}, audio running={}",
             video.len(),
             start,
             video.last().unwrap().pts,
+            audio_frames,
             audio.len(),
-            audio.first().map(|p| p.pts).unwrap_or(0),
-            audio.last().map(|p| p.pts).unwrap_or(0),
+            audio.first().and_then(|t| t.1.first()).map_or(0, |p| p.pts),
+            audio.first().and_then(|t| t.1.last()).map_or(0, |p| p.pts),
             self.shared.audio_enabled,
             self.shared.audio_ok.load(Ordering::Relaxed)
         );
-        let sound = ap.as_deref().filter(|_| !audio.is_empty()).map(|p| (&audio[..], p));
-        mux::write_clip(path, format, &video, self.shared.fps, &self.shared.video_params, sound)?;
+        let sound: Vec<_> = audio.iter().map(|(title, packets, params)| mux::Sound { title: *title, packets, params }).collect();
+        mux::write_clip(path, format, &video, self.shared.fps, &self.shared.video_params, &sound)?;
         let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        Ok(SaveInfo { seconds, bytes, audio_frames: audio.len(), audio_wanted: self.shared.audio_enabled,
+        Ok(SaveInfo { seconds, bytes, audio_frames, audio_wanted: self.shared.audio_enabled,
             mic_missing: self.shared.mic_enabled && !self.shared.mic_ok.load(Ordering::Relaxed),
         })
     }

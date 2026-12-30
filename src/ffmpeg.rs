@@ -30,6 +30,11 @@ struct RawEnc(c_void);
 struct RawParams(c_void);
 #[repr(C)]
 struct RawMux(c_void);
+#[repr(C)]
+struct RawAudio {
+    par: *const RawParams,
+    title: *const c_char,
+}
 
 type Release = unsafe extern "C" fn(*mut c_void, *mut u8);
 
@@ -45,7 +50,7 @@ unsafe extern "C" {
     fn lux_enc_params(e: *mut RawEnc) -> *mut RawParams;
     fn lux_enc_free(e: *mut RawEnc);
     fn lux_params_free(p: *mut RawParams);
-    fn lux_mux_open(path: *const c_char, format: *const c_char, video: *const RawParams, fps: c_int, audio: *const RawParams, opts: *const Kv, n: c_int, err: *mut c_char, errlen: c_int) -> *mut RawMux;
+    fn lux_mux_open(path: *const c_char, format: *const c_char, video: *const RawParams, fps: c_int, audio: *const RawAudio, naudio: c_int, opts: *const Kv, n: c_int, err: *mut c_char, errlen: c_int) -> *mut RawMux;
     fn lux_mux_write(m: *mut RawMux, stream: c_int, data: *const u8, size: c_int, pts: i64, dts: i64, duration: i64, key: c_int, err: *mut c_char, errlen: c_int) -> c_int;
     fn lux_mux_close(m: *mut RawMux, err: *mut c_char, errlen: c_int) -> c_int;
     #[cfg(test)]
@@ -277,11 +282,18 @@ impl AudioEnc {
     }
 }
 
+/// An audio track to create in a file.
+pub struct AudioStream<'a> {
+    pub params: &'a CodecParams,
+    /// Name shown by editors and players, if the format can store one.
+    pub title: Option<&'a str>,
+}
+
 /// Writes one clip.
 pub struct Muxer(*mut RawMux);
 
 impl Muxer {
-    pub fn create(path: &Path, format: RecordFormat, video: &CodecParams, fps: u32, audio: Option<&CodecParams>) -> Result<Muxer, String> {
+    pub fn create(path: &Path, format: RecordFormat, video: &CodecParams, fps: u32, audio: &[AudioStream]) -> Result<Muxer, String> {
         load()?;
         let mut opts: Vec<(String, String)> = format.muxer_options().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         if format == RecordFormat::Hls {
@@ -289,11 +301,17 @@ impl Muxer {
             opts.push(("hls_segment_filename".into(), format!("{stem}_%03d.ts")));
         }
         let (cpath, cfmt) = (cstr(&path.to_string_lossy())?, cstr(format.muxer())?);
+        let titles = audio.iter().map(|a| a.title.map(cstr).transpose()).collect::<Result<Vec<_>, String>>()?;
+        let tracks: Vec<RawAudio> = audio
+            .iter()
+            .zip(&titles)
+            .map(|(a, t)| RawAudio { par: a.params.0.as_ptr(), title: t.as_ref().map_or(null(), |t| t.as_ptr()) })
+            .collect();
         let mut err = ErrBuf::new();
         let raw = with_opts(&opts, |kv, n| unsafe {
             let len = err.len();
-            let a = audio.map_or(null(), |a| a.0.as_ptr() as *const _);
-            lux_mux_open(cpath.as_ptr(), cfmt.as_ptr(), video.0.as_ptr(), fps as c_int, a, kv, n, err.ptr(), len)
+            let (a, na) = (tracks.as_ptr(), tracks.len() as c_int);
+            lux_mux_open(cpath.as_ptr(), cfmt.as_ptr(), video.0.as_ptr(), fps as c_int, a, na, kv, n, err.ptr(), len)
         })?;
         if raw.is_null() {
             Err(err.text())
@@ -302,7 +320,7 @@ impl Muxer {
         }
     }
 
-    /// Stream 0 is video (timestamps in frames), stream 1 is audio (timestamps in samples).
+    /// Stream 0 is video (timestamps in frames), the audio tracks follow from 1 (timestamps in samples).
     pub fn write(&mut self, stream: usize, data: &[u8], pts: i64, dts: i64, duration: i64, key: bool) -> Result<(), String> {
         let mut err = ErrBuf::new();
         let len = err.len();

@@ -15,8 +15,8 @@ hotkey it saves that footage to a video file. Nothing is written to disk until y
   installer or a portable download.
 - **HDR friendly.** If your monitor is in HDR mode, clips are converted to SDR on the GPU so they don't
   look washed out (same idea as OBS's "Force SDR").
-- **One audio track.** Game/desktop sound and, if you want, your microphone are mixed into a single track, with a
-  separate level slider for the mic so you can fix quiet clips without changing your Windows mic volume.
+- **Your microphone, your way.** Mix it into the game/desktop sound, or save it as a separate audio track for editing. It
+  has its own level slider, so you can fix quiet clips without changing your Windows mic volume.
 
 ![Settings window](docs/settings.png)
 
@@ -73,7 +73,8 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 | Save hotkey | Click the box, then press the key combination you want. |
 | Pause hotkey | Optional. Pauses and resumes recording from the keyboard, even in a game (you hear a beep). Empty by default; click to set one, **Clear** to remove it. |
 | Save folder | Where clips are written, `LuxReplay-Clips` in your Videos folder by default. Type a path or press **Browse...** to pick a folder. |
-| Audio | Record game/desktop sound, and optionally mix in your default microphone (off by default). |
+| Audio | Record game/desktop sound, and optionally your default microphone (off by default). |
+| Mic track | **Mixed with desktop sound** (default): one track, heard in every player. **Separate audio track**: desktop sound is track 1 and your microphone track 2, so you can adjust or mute your voice in a video editor. Most players, websites and chat apps only play track 1. Not available for FLV. |
 | Mic level | Boosts or lowers the microphone **in clips only** (0 to 400 %, default 100 %). Discord and Windows are not affected. If clips sound too quiet, try 130-200 %. Loud peaks are softened instead of crackling. |
 | Cursor | Show the mouse cursor in clips (on by default; games that hide it stay without one). |
 | HDR | Convert HDR to SDR so clips look right (on by default; only does anything while the monitor is in HDR mode). |
@@ -127,6 +128,10 @@ can't play lossless sound (PCM, ALAC, FLAC). Choose **AAC**, the default, under 
 **No sound in clips.** The save notification says *"Clip saved WITHOUT sound"* when audio capture isn't
 working. Make sure the sound is playing through your *default* playback device.
 
+**My voice is missing when I play or share a clip.** If *Mic track* is set to *Separate audio track*, your voice is on the
+second track, and most players, websites and chat apps only play the first. Pick the other track in the player (VLC:
+*Audio > Audio Track*), or choose *Mixed with desktop sound* under Settings > Audio for clips you share directly.
+
 **"no microphone" notice.** Check Windows Settings > Privacy & security > Microphone > *Let desktop apps
 access your microphone*.
 
@@ -178,7 +183,7 @@ Windows install without the Visual C++ Redistributable.
 | Video encode | `src/encoder.rs`, `src/ffmpeg.rs`, `src/ff/shim.c` | FFmpeg libraries. NVENC and AMF take GPU textures directly; Quick Sync and the CPU encoders get the picture through RAM. |
 | Encoder settings | `src/encopts.rs` | Which settings, formats and codecs go together. |
 | What this PC can do | `src/system.rs` | Tries each encoder once, and reads the GPU and monitors. |
-| Audio | `src/audio.rs`, `src/mixer.rs` | WASAPI loopback + microphone, mixed on a clock into one 48 kHz stream. |
+| Audio | `src/audio.rs`, `src/mixer.rs` | WASAPI loopback + microphone, mixed on a clock into one 48 kHz stream, or kept as two in step. |
 | Replay buffer | `src/ring.rs` | Rolling buffer of *encoded* packets (RAM is about bitrate x length). |
 | Saving | `src/mux.rs` | Writes the packets to the chosen format without re-encoding. |
 | Tray, hotkey | `src/app.rs`, `src/hotkey.rs` | Hidden window, tray icon, global hotkey. |
