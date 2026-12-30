@@ -4,10 +4,10 @@
 
 use crate::hdr::{ToneParams, HLSL};
 use crate::ring::HNS;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
-use windows::core::{s, Error, IInspectable, Interface, Result, BOOL, PCSTR};
+use windows::core::{s, Error, IInspectable, Interface, Result, BOOL, PCSTR, PCWSTR};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -22,17 +22,15 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS, HMONITOR};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
-/// Frames the encoder may still be holding. Beyond this we drop frames instead of
-/// queueing, so a slow encoder can never grow memory or stall the game.
-pub const MAX_INFLIGHT: usize = 8;
-/// Must stay comfortably above MAX_INFLIGHT: slots are reused round-robin, and a slot may only be
-/// overwritten once the encoder is done with it.
-pub const NV12_POOL: usize = 20;
+/// Textures on top of what the encoder holds: frames waiting for their tick, the one being repeated
+/// and the one being captured. When all are taken a frame is dropped instead of queued, so a slow
+/// encoder can never grow memory or stall the game.
+pub const SPARE_SLOTS: usize = 8;
 
 /// Where frames go, for the optional debug log (a few relaxed atomic adds per frame).
 #[derive(Default)]
@@ -54,7 +52,7 @@ pub fn fail(msg: &str) -> Error {
 }
 
 /// Wrapper to move COM objects into threads. Everything wrapped here is free-threaded
-/// (D3D11 device is created multithread-protected, MF transforms are MTA-safe).
+/// (the D3D11 device is created multithread-protected).
 pub struct SendCom<T>(pub T);
 unsafe impl<T> Send for SendCom<T> {}
 unsafe impl<T> Sync for SendCom<T> {}
@@ -69,7 +67,6 @@ struct CbState {
     conv: Converter,
     tm: Option<Tonemap>,
     next_due: i64,
-    next_slot: usize,
     last_size: windows::Graphics::SizeInt32,
 }
 
@@ -119,6 +116,12 @@ pub struct MonitorEntry {
     pub width: u32,
     pub height: u32,
     pub primary: bool,
+    /// Refresh rate in Hz, rounded.
+    pub refresh_hz: u32,
+    /// The monitor can be switched to HDR (whether or not it is right now).
+    pub hdr_capable: bool,
+    /// PCI vendor id of the GPU it is connected to.
+    pub gpu_vendor: u32,
 }
 
 fn gdi_number(name: &[u16; 32]) -> u32 {
@@ -178,6 +181,9 @@ pub fn monitor_entries() -> Vec<MonitorEntry> {
             width: m.width,
             height: m.height,
             primary: i == primary,
+            refresh_hz: refresh_hz(&m.device_name),
+            hdr_capable: output_is_hdr(&m.output) || hdr_capable(&m.device_name),
+            gpu_vendor: unsafe { m.adapter.GetDesc1() }.map(|d| d.VendorId).unwrap_or(0),
         })
         .collect()
 }
@@ -211,6 +217,24 @@ fn display_path_for(device_name: &[u16; 32]) -> Option<DISPLAYCONFIG_PATH_INFO> 
         }
         None
     }
+}
+
+fn refresh_hz(device_name: &[u16; 32]) -> u32 {
+    let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let ok = unsafe { EnumDisplaySettingsW(PCWSTR(device_name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool();
+    // 0 and 1 mean "the hardware default"
+    if ok && mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency } else { 60 }
+}
+
+fn hdr_capable(device_name: &[u16; 32]) -> bool {
+    let Some(p) = display_path_for(device_name) else { return false };
+    let mut info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+    info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+    info.header.size = std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+    info.header.adapterId = p.targetInfo.adapterId;
+    info.header.id = p.targetInfo.id;
+    // bit 0 = advancedColorSupported
+    unsafe { DisplayConfigGetDeviceInfo(&mut info.header) == 0 && info.Anonymous.value & 1 != 0 }
 }
 
 /// Windows' "SDR content brightness" for the monitor with this GDI name (e.g. \\.\DISPLAY1), in nits.
@@ -347,7 +371,7 @@ pub fn open_source(index: u32, gpu_priority: crate::config::GpuPriority) -> Resu
     } else {
         crate::log!("GPU device thread priority: couldn't query IDXGIDevice; no DXGI priority applied");
     }
-    // Required because Media Foundation and the capture callback share this device.
+    // Required because the encoder and the capture callback share this device.
     let mt: ID3D11Multithread = context.cast()?;
     unsafe {
         let _ = mt.SetMultithreadProtected(true);
@@ -367,15 +391,46 @@ pub fn open_source(index: u32, gpu_priority: crate::config::GpuPriority) -> Resu
 
 /// A ring of NV12 textures the video processor writes into and the encoder reads from.
 pub struct Nv12Pool {
-    pub textures: Vec<ID3D11Texture2D>,
+    textures: Vec<ID3D11Texture2D>,
     views: Vec<ID3D11VideoProcessorOutputView>,
+    /// Users per texture; only a texture with none may be written to.
+    users: Vec<AtomicU32>,
+}
+
+/// A share in one texture of the pool. The texture is reused once every `Slot` for it is dropped.
+pub struct Slot {
+    pool: Arc<Nv12Pool>,
+    index: usize,
+}
+
+impl Slot {
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        &self.pool.textures[self.index]
+    }
+
+    fn view(&self) -> &ID3D11VideoProcessorOutputView {
+        &self.pool.views[self.index]
+    }
+}
+
+impl Clone for Slot {
+    fn clone(&self) -> Self {
+        self.pool.users[self.index].fetch_add(1, Ordering::Relaxed);
+        Slot { pool: self.pool.clone(), index: self.index }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.pool.users[self.index].fetch_sub(1, Ordering::Release);
+    }
 }
 
 unsafe impl Send for Nv12Pool {}
 unsafe impl Sync for Nv12Pool {}
 
 impl Nv12Pool {
-    fn new(gpu: &Gpu, venum: &ID3D11VideoProcessorEnumerator, vdev: &ID3D11VideoDevice, w: u32, h: u32) -> Result<Self> {
+    fn new(gpu: &Gpu, venum: &ID3D11VideoProcessorEnumerator, vdev: &ID3D11VideoDevice, w: u32, h: u32, count: usize) -> Result<Self> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
@@ -390,7 +445,7 @@ impl Nv12Pool {
         };
         let mut textures = Vec::new();
         let mut views = Vec::new();
-        for _ in 0..NV12_POOL {
+        for _ in 0..count {
             let mut tex: Option<ID3D11Texture2D> = None;
             unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex))? };
             let tex = tex.ok_or_else(|| fail("CreateTexture2D returned nothing"))?;
@@ -403,12 +458,19 @@ impl Nv12Pool {
             views.push(view.ok_or_else(|| fail("no output view"))?);
             textures.push(tex);
         }
-        Ok(Nv12Pool { textures, views })
+        let users = (0..count).map(|_| AtomicU32::new(0)).collect();
+        Ok(Nv12Pool { textures, views, users })
+    }
+
+    /// An unused texture, or None while all of them are busy.
+    fn acquire(self: &Arc<Self>) -> Option<Slot> {
+        let index = self.users.iter().position(|u| u.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok())?;
+        Some(Slot { pool: self.clone(), index })
     }
 }
 
 pub struct FrameJob {
-    pub slot: usize,
+    pub slot: Slot,
     pub pts: i64,
 }
 
@@ -420,7 +482,7 @@ struct Converter {
 }
 
 impl Converter {
-    fn new(gpu: &Gpu, native: (u32, u32), out: (u32, u32), fps: u32) -> Result<(Self, Nv12Pool)> {
+    fn new(gpu: &Gpu, native: (u32, u32), out: (u32, u32), fps: u32, slots: usize) -> Result<(Self, Nv12Pool)> {
         let vdev: ID3D11VideoDevice = gpu.device.cast()?;
         let vctx: ID3D11VideoContext = gpu.context.cast()?;
         let cd = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
@@ -435,7 +497,7 @@ impl Converter {
         };
         let venum = unsafe { vdev.CreateVideoProcessorEnumerator(&cd)? };
         let vproc = unsafe { vdev.CreateVideoProcessor(&venum, 0)? };
-        let pool = Nv12Pool::new(gpu, &venum, &vdev, out.0, out.1)?;
+        let pool = Nv12Pool::new(gpu, &venum, &vdev, out.0, out.1, slots)?;
 
         unsafe {
             // RGB (full range) in -> BT.709 limited-range YCbCr out.
@@ -629,7 +691,6 @@ pub struct Capture {
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     token: i64,
-    pub nv12: Arc<Nv12Pool>,
     /// Set when HDR conversion could not be set up and capture fell back to plain 8-bit.
     pub warning: Option<String>,
 }
@@ -641,11 +702,11 @@ impl Capture {
         fps: u32,
         cursor: bool,
         tone: Option<ToneParams>,
+        slots: usize,
         tx: SyncSender<FrameJob>,
-        inflight: Arc<AtomicUsize>,
         stats: Arc<Stats>,
     ) -> Result<Capture> {
-        let (conv, pool_tex) = Converter::new(&src.gpu, src.native, out, fps)?;
+        let (conv, pool_tex) = Converter::new(&src.gpu, src.native, out, fps, slots)?;
         let mut warning = None;
         let tm = match tone {
             Some(p) => match Tonemap::new(&src.gpu, src.native, p) {
@@ -673,10 +734,10 @@ impl Capture {
         )?;
 
         let interval = HNS / fps.max(1) as i64;
-        let nv12_cb = nv12.clone();
+        let nv12_cb = nv12;
         let dev_cb = SendCom(winrt_dev.clone());
         let gpu_cb = SendCom(src.gpu.clone());
-        let state = SendCom(std::sync::Mutex::new(CbState { conv, tm, next_due: 0, next_slot: 0, last_size: size }));
+        let state = SendCom(std::sync::Mutex::new(CbState { conv, tm, next_due: 0, last_size: size }));
         let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |sender, _| {
             let Some(pool) = sender.as_ref() else { return Ok(()) };
             // This runs on a thread-pool thread; make sure a CPU-hungry game can't starve it.
@@ -702,11 +763,11 @@ impl Capture {
                 let missed = (pts - st.next_due) / interval + 1;
                 st.next_due += missed * interval;
             }
-            if inflight.load(Ordering::Relaxed) >= MAX_INFLIGHT {
+            let Some(slot) = nv12_cb.acquire() else {
                 stats.dropped_busy.fetch_add(1, Ordering::Relaxed);
                 let _ = frame.Close();
                 return Ok(());
-            }
+            };
 
             let cs = frame.ContentSize()?;
             if cs.Width != st.last_size.Width || cs.Height != st.last_size.Height {
@@ -716,20 +777,16 @@ impl Capture {
 
             let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
             let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
-            let slot = st.next_slot;
-            st.next_slot = (slot + 1) % NV12_POOL;
             match &st.tm {
                 Some(tm) => {
                     tm.run(gpu_cb.get(), &tex)?;
-                    st.conv.blt(&tm.target, &nv12_cb.views[slot])?;
+                    st.conv.blt(&tm.target, slot.view())?;
                 }
-                None => st.conv.blt(&tex, &nv12_cb.views[slot])?,
+                None => st.conv.blt(&tex, slot.view())?,
             }
             let _ = frame.Close();
 
-            inflight.fetch_add(1, Ordering::Relaxed);
             if tx.try_send(FrameJob { slot, pts }).is_err() {
-                inflight.fetch_sub(1, Ordering::Relaxed);
                 stats.dropped_busy.fetch_add(1, Ordering::Relaxed);
             } else {
                 stats.kept.fetch_add(1, Ordering::Relaxed);
@@ -743,7 +800,7 @@ impl Capture {
         let _ = session.SetIsBorderRequired(false); // Windows 11: no yellow capture border
         let _ = session.SetMinUpdateInterval(TimeSpan { duration: 10_000 });
         session.StartCapture()?;
-        Ok(Capture { session, pool: frame_pool, token, nv12, warning })
+        Ok(Capture { session, pool: frame_pool, token, warning })
     }
 
     pub fn stop(self) {

@@ -2,13 +2,17 @@
 
 A tiny instant-replay recorder for Windows, in the spirit of OBS's *Replay Buffer* but with almost
 nothing else: it keeps the last few minutes of your screen and audio in RAM, and when you press a
-hotkey it saves that footage to an MP4. Nothing is written to disk until you press the key.
+hotkey it saves that footage to a video file. Nothing is written to disk until you press the key.
 
-- **Light on your game.** Screen capture, scaling and H.264 encoding all happen on the GPU's hardware
-  encoder (NVENC / AMF / Quick Sync). Encoded video and audio stay in RAM until you save; saving
-  copies them into an MP4 with no re-encoding.
-- **Small.** One `LuxReplay.exe`, no background services. It sits in the system tray and is available
-  as either an installer or a portable download.
+- **Light on your game.** Screen capture and scaling happen on the GPU, and by default so does encoding
+  (NVIDIA NVENC, AMD AMF or Intel Quick Sync). Encoded video and audio stay in RAM until you save; saving
+  copies them into a file with no re-encoding.
+- **OBS's recording settings.** Choose the format, video and audio encoder, rate control, preset, tuning,
+  profile, B-frames and more, or leave the defaults alone.
+- **Knows your PC.** Settings only offers encoders that really start on your hardware, and the frame rates and
+  resolutions your monitor can show. The window follows the Windows light/dark theme.
+- **Self-contained.** No background services. It sits in the system tray and is available as either an
+  installer or a portable download.
 - **HDR friendly.** If your monitor is in HDR mode, clips are converted to SDR on the GPU so they don't
   look washed out (same idea as OBS's "Force SDR").
 - **One audio track.** Game/desktop sound and your microphone are mixed into a single track, with a
@@ -24,7 +28,7 @@ On the [Releases](../../releases) page there are two downloads. Pick one:
   administrator prompt, adds a Start menu entry and an uninstaller in *Settings > Apps*. Updating is
   just running a newer installer.
 - **`LuxReplay-Portable-x.y.z.zip`, the portable version.** No installation: unzip it into a folder of its own (for
-  example `C:\Tools\LuxReplay\`) and double-click `LuxReplay.exe`. Delete the folder to remove it.
+  example `C:\Tools\LuxReplay\`) and double-click `LuxReplay.exe`. Keep the DLL files next to it. Delete the folder to remove it.
 
 Then:
 
@@ -43,11 +47,10 @@ check it or build it yourself.
 
 - Windows 10 (version 2004 or newer) or Windows 11, 64-bit. Windows 11 is recommended: on some Windows 10
   versions Windows draws a yellow border around the captured screen.
-- A GPU with a hardware H.264 encoder and its current driver. It was developed and tested on an
-  **NVIDIA** card. **AMD** and **Intel** GPUs use the same Windows APIs and should work, but they are
-  untested, so please open an issue if yours doesn't (include the log, see *Troubleshooting*).
-- On Windows "N" / "KN" editions, install Microsoft's *Media Feature Pack* (otherwise the video
-  encoder is missing).
+- A graphics card with a hardware encoder and a current driver is recommended. It was developed and tested on an
+  **NVIDIA** card. **AMD** and **Intel** encoders are supported but have not been tested on real hardware, so
+  please open an issue if yours doesn't work (include the log, see *Troubleshooting*). Without a hardware
+  encoder LuxReplay uses the processor (x264), which costs noticeably more CPU.
 
 ## Settings
 
@@ -58,8 +61,13 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 | --- | --- |
 | Replay length | How much footage a save keeps, 5 seconds to 5 minutes. Longer = more RAM. |
 | Resolution | Output size of the clips. Default is **Native** (your monitor's resolution); lower options scale down on the GPU. Clips are never upscaled. |
-| Quality | Bitrate preset: Low, Medium, High, Ultra. The window shows the estimated clip size and RAM use. |
-| Frame rate | 30, 60 or 120 fps. Clips are constant frame rate (see below). |
+| Recording format | Hybrid MP4 (default), Hybrid MOV, MKV, MP4, MOV, fragmented MP4/MOV, FLV, MPEG-TS or HLS. Only the encoders a format can hold are offered. |
+| Video encoder | The encoders that work on this PC: NVIDIA, AMD or Intel hardware encoders, and x264, SVT-AV1 and AOM AV1 on the processor. |
+| Encoder settings | Rate control, bitrate or quality, keyframe interval, preset, tuning, multipass, profile, look-ahead, adaptive quantization, B-frames and custom options. The list changes with the encoder. |
+| Audio encoder, bitrate | AAC (default), Opus, FLAC, ALAC or PCM; 64 to 320 Kbps for AAC and Opus. The others are lossless. |
+| Memory limit | The most RAM the video buffer may use. When it is reached, the oldest footage goes first. |
+| File name prefix | What saved clips' names start with. |
+| Frame rate | 30, 60 or 120 fps, as far as your monitor goes. Clips are constant frame rate (see below). |
 | Monitor | One numbered button per connected monitor, in the same order as Windows' Display settings. Hover a number to see that monitor's name. |
 | Save hotkey | Click the box, then press the key combination you want. |
 | Pause hotkey | Optional. Pauses and resumes recording from the keyboard, even in a game (you hear a beep). Empty by default; click to set one, **Clear** to remove it. |
@@ -93,7 +101,7 @@ the Settings window lists what it ignored; press Apply there to rewrite the file
 ## Good to know
 
 - **Use borderless-windowed or windowed mode** for games. Exclusive fullscreen can capture a black screen.
-- **Clip length:** saves start on a keyframe (one every 2 seconds), so a clip can be up to 2 seconds
+- **Clip length:** saves start on a keyframe (one every 2 seconds), so with the default keyframe interval a clip can be up to 2 seconds
   longer than the length you chose.
 - **Frame rate:** clips are true constant frame rate. Windows only delivers a new frame when something on
   screen changes, so unchanged frames are repeated (very cheap for the encoder). If a game renders fewer
@@ -108,6 +116,9 @@ the Settings window lists what it ignored; press Apply there to rewrite the file
   location: if you move the exe, untick and re-tick the option (Apply each time).
 
 ## Troubleshooting
+
+**A clip plays without sound in some program.** Some players, browsers and chat apps
+can't play lossless sound (PCM, ALAC, FLAC). Choose **AAC**, the default, under Settings > Audio for clips you share.
 
 **No sound in clips.** The save notification says *"Clip saved WITHOUT sound"* when audio capture isn't
 working. Make sure the sound is playing through your *default* playback device.
@@ -133,7 +144,7 @@ Attach it if you open an issue.
 LuxReplay, removes the startup entry if you had one, and asks whether to delete your settings too.
 
 **Portable:** untick **Start LuxReplay when I sign in or unlock my PC** in Settings and press Apply, choose **Exit** from
-the tray menu, then delete `LuxReplay.exe` and the folder `%APPDATA%\LuxReplay`.
+the tray menu, then delete the LuxReplay folder and the folder `%APPDATA%\LuxReplay`.
 
 Your saved clips are never deleted.
 
@@ -148,9 +159,10 @@ cd LuxReplay
 build.bat
 ```
 
-`build.bat` runs `cargo build --release` and leaves the exe at `target\release\LuxReplay.exe`. Run the
+`build.bat` downloads the FFmpeg libraries once (`tools\get-ffmpeg.ps1`, pinned version with a checksum), runs
+`cargo build --release` and leaves the exe and its DLLs in `target\release`. Run the
 tests with `cargo test`. To also build the installer, install [Inno Setup](https://jrsoftware.org/isdl.php) (6.3 or newer, 7 works too)
-and run `installer\build-installer.bat`. The release build links the C runtime statically, so the exe runs on a clean
+and run `installer\build-installer.bat`. The release build links the C runtime statically, so it runs on a clean
 Windows install without the Visual C++ Redistributable.
 
 ### How it works
@@ -159,10 +171,12 @@ Windows install without the Visual C++ Redistributable.
 | --- | --- | --- |
 | Screen capture | `src/capture.rs` | Windows Graphics Capture; frames stay on the GPU. The D3D11 video processor scales and converts to NV12; HDR is tone-mapped by a small pixel shader (`src/hdr.rs` holds the reference math). |
 | Frame pacing | `src/pacer.rs` | Fixed-rate tick grid for constant-frame-rate output. |
-| Video encode | `src/encoder.rs` | Hardware H.264 through a Media Foundation transform, fed GPU textures directly. |
-| Audio | `src/audio.rs`, `src/mixer.rs` | WASAPI loopback + microphone, mixed on a clock into one 48 kHz stream, encoded as AAC. |
+| Video encode | `src/encoder.rs`, `src/ffmpeg.rs`, `src/ff/shim.c` | FFmpeg libraries. NVENC and AMF take GPU textures directly; Quick Sync and the CPU encoders get the picture through RAM. |
+| Encoder settings | `src/encopts.rs` | Which settings, formats and codecs go together. |
+| What this PC can do | `src/system.rs` | Tries each encoder once, and reads the GPU and monitors. |
+| Audio | `src/audio.rs`, `src/mixer.rs` | WASAPI loopback + microphone, mixed on a clock into one 48 kHz stream. |
 | Replay buffer | `src/ring.rs` | Rolling buffer of *encoded* packets (RAM is about bitrate x length). |
-| Saving | `src/mux.rs`, `src/h264.rs` | Remuxes packets to MP4 without re-encoding. |
+| Saving | `src/mux.rs` | Writes the packets to the chosen format without re-encoding. |
 | Tray, hotkey | `src/app.rs`, `src/hotkey.rs` | Hidden window, tray icon, global hotkey. |
 | Settings window | `src/settings.rs` | egui. It runs as a separate short-lived process (`LuxReplay.exe --settings`), so no UI code is loaded while you game. |
 | Start with Windows | `src/startup.rs` | Task Scheduler task via `schtasks.exe`. |
@@ -175,4 +189,6 @@ Publishing a new version: see [docs/RELEASING.md](docs/RELEASING.md).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+LuxReplay's own code is MIT, see [LICENSE](LICENSE). The downloads include unmodified
+[FFmpeg](https://ffmpeg.org) 9.1 libraries (the [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) full build, which contains x264),
+licensed under the GPL version 3; the licence is included as `FFmpeg-LICENSE.txt`.

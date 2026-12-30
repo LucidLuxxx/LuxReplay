@@ -7,11 +7,11 @@ use crate::pipeline::Pipeline;
 use crate::util;
 use std::cell::RefCell;
 use std::time::SystemTime;
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::core::{w, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetPriorityClass, ProcessPowerThrottling, SetPriorityClass,
+    CreateEventW, CreateMutexW, GetCurrentProcess, ResetEvent, SetEvent, GetPriorityClass, ProcessPowerThrottling, SetPriorityClass,
     SetProcessInformation, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
     HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -53,6 +53,14 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+/// For problems that make running pointless.
+pub fn fatal(text: &str) {
+    let text = wide(text);
+    unsafe {
+        MessageBoxW(None, PCWSTR(text.as_ptr()), w!("LuxReplay"), MB_OK | MB_ICONERROR);
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -206,8 +214,11 @@ fn start_pipeline(hwnd: HWND, st: &mut State) {
         }
         Err(e) => {
             crate::log!("could not start recording: {}", e);
-            st.last_error = Some(e.clone());
-            balloon(hwnd, "LuxReplay can't record", &e);
+            // It is retried every few seconds; say so only once.
+            if st.last_error.as_ref() != Some(&e) {
+                balloon(hwnd, "LuxReplay can't record", &e);
+            }
+            st.last_error = Some(e);
         }
     }
 }
@@ -225,9 +236,9 @@ fn do_save(hwnd: HWND, st: &mut State) {
     };
     let dir = std::path::PathBuf::from(&st.cfg.save_dir);
     let _ = std::fs::create_dir_all(&dir);
-    let path = util::unique_path(&dir, &util::local_now().file_stem(), "mp4");
+    let path = util::unique_path(&dir, &util::local_now().file_stem(&st.cfg.file_prefix), st.cfg.record_format.extension());
     let started = std::time::Instant::now();
-    match p.save(st.cfg.replay_seconds, &path) {
+    match p.save(st.cfg.replay_seconds, st.cfg.record_format, &path) {
         Ok(info) => {
             crate::log!(
                 "saved {} ({:.1}s, {:.1} MB, took {} ms)",
@@ -376,13 +387,44 @@ fn reload_config(hwnd: HWND, st: &mut State) {
     st.cfg = new;
     register_hotkeys(hwnd, st);
     if restart {
+        st.last_error = None;
         stop_pipeline(st);
         start_pipeline(hwnd, st);
     } else if let Some(p) = &st.pipeline {
-        p.set_window(st.cfg.replay_seconds);
+        p.set_limits(&st.cfg);
         p.set_mic_boost(st.cfg.mic_boost_percent);
     }
     tray_tip(hwnd, &idle_tip(st));
+}
+
+/// Signalled when LuxReplay exits, so an open Settings window (a separate process) closes with it.
+pub fn quit_event() -> Option<HANDLE> {
+    unsafe { CreateEventW(None, true, false, w!("Local\\LuxReplayQuit")) }.ok()
+}
+
+fn close_settings_windows() {
+    if let Some(ev) = quit_event() {
+        unsafe {
+            let _ = SetEvent(ev);
+        }
+    }
+}
+
+/// Let the tray menu follow the Windows light/dark setting. There is no documented way for classic
+/// menus; these two uxtheme functions (by ordinal, Windows 10 1903+) are what other tray apps use.
+/// If they are missing the menu simply stays light.
+fn follow_system_theme() {
+    unsafe {
+        let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        let by_ordinal = |n: usize| GetProcAddress(ux, PCSTR(n as *const u8));
+        if let (Some(set_mode), Some(flush)) = (by_ordinal(135), by_ordinal(136)) {
+            const ALLOW_DARK: i32 = 1;
+            let set_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
+            let flush: extern "system" fn() = std::mem::transmute(flush);
+            set_mode(ALLOW_DARK);
+            flush();
+        }
+    }
 }
 
 fn launch_settings() {
@@ -397,6 +439,7 @@ fn open_folder(dir: &str) {
 }
 
 unsafe fn show_menu(hwnd: HWND) {
+    follow_system_theme();
     let paused = STATE.with(|s| s.borrow().as_ref().map(|s| s.paused).unwrap_or(false));
     let hk = STATE.with(|s| s.borrow().as_ref().map(|s| s.cfg.hotkey.clone()).unwrap_or_default());
     let menu = CreatePopupMenu().unwrap();
@@ -475,8 +518,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             tray_tip(hwnd, &idle_tip(st));
                         }
                     }
+                    // e.g. the graphics driver was updated or crashed: start over
+                    if let Some(why) = st.pipeline.as_ref().and_then(|p| p.failure()) {
+                        stop_pipeline(st);
+                        st.last_error = Some(why);
+                    }
                     // a failed start (e.g. encoder busy) is retried every few seconds
-                    if st.pipeline.is_none() && !st.paused && st.last_error.is_some() {
+                    if st.tick % 4 == 0 && st.pipeline.is_none() && !st.paused && st.last_error.is_some() {
                         start_pipeline(hwnd, st);
                         tray_tip(hwnd, &idle_tip(st));
                     }
@@ -539,6 +587,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     stop_pipeline(&mut st);
                 }
             });
+            close_settings_windows();
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -557,7 +606,6 @@ pub fn run(autostart: bool) {
             return;
         }
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-        let _ = windows::Win32::Media::MediaFoundation::MFStartup(windows::Win32::Media::MediaFoundation::MF_VERSION, 0);
 
         let hinst = GetModuleHandleW(None).unwrap();
         let class = w!("LuxReplayHidden");
@@ -579,13 +627,18 @@ pub fn run(autostart: bool) {
         )
         .expect("create window");
 
-        let cfg = Config::load();
+        let mut cfg = Config::load();
+        if !crate::config::has_encoder_settings() {
+            // New installation or an update from 1.1: start with the encoder this PC has.
+            cfg.set_encoder_settings(crate::system::default_encoder_settings(&cfg));
+            let _ = cfg.save();
+        }
+        if let Some(ev) = quit_event() {
+            let _ = ResetEvent(ev); // the handle stays open on purpose, that keeps the event alive
+        }
         opt_out_of_power_throttling();
         apply_priority(cfg.cpu_priority);
         apply_gpu_priority(cfg.gpu_priority);
-        if !std::path::Path::new(&crate::config::config_path()).exists() {
-            let _ = cfg.save();
-        }
         tray_add(hwnd);
         let mut st = State {
             cfg_mtime: cfg_mtime(),
@@ -612,6 +665,5 @@ pub fn run(autostart: bool) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        let _ = windows::Win32::Media::MediaFoundation::MFShutdown();
     }
 }

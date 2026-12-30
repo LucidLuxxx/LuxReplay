@@ -10,7 +10,7 @@ set "RC=%errorlevel%"
 echo.
 if "%RC%"=="0" (echo Finished.) else (echo Something went wrong - read the messages above.)
 rem Opened by double-clicking? Then keep the window open so the messages can be read.
-echo %cmdcmdline% | find /i "/c" >nul && pause
+echo %cmdcmdline% | "%SystemRoot%\System32\find.exe" /i "/c" >nul && pause
 exit /b %RC%
 
 :main
@@ -39,7 +39,7 @@ if not defined VER (
 )
 
 echo.
-echo [1/3] Building LuxReplay %VER% - the first build takes a few minutes ...
+echo [1/4] Building LuxReplay %VER% - the first build takes a few minutes ...
 call "%~dp0..\build.bat"
 if errorlevel 1 exit /b 1
 if not exist "%~dp0..\target\release\LuxReplay.exe" (
@@ -48,7 +48,7 @@ if not exist "%~dp0..\target\release\LuxReplay.exe" (
 )
 
 echo.
-echo [2/3] Creating the installer ...
+echo [2/4] Creating the installer ...
 "%ISCC%" /DAppVersion=%VER% "%~dp0LuxReplay.iss"
 if errorlevel 1 (
     echo Installer build failed.
@@ -56,10 +56,19 @@ if errorlevel 1 (
 )
 
 echo.
-echo [3/3] Done. The installer is in the dist folder:
+echo [3/4] Creating the portable zip ...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\tools\make-portable.ps1" -Version %VER%
+if errorlevel 1 (
+    echo Creating the portable zip failed.
+    exit /b 1
+)
+
+echo.
+echo [4/4] Done. Both downloads are in the dist folder:
 echo     %~dp0..\dist\LuxReplay-Setup-%VER%.exe
+echo     %~dp0..\dist\LuxReplay-Portable-%VER%.zip
 echo.
 echo SHA-256 checksums for the release notes:
 certutil -hashfile "%~dp0..\dist\LuxReplay-Setup-%VER%.exe" SHA256
-certutil -hashfile "%~dp0..\target\release\LuxReplay.exe" SHA256
+certutil -hashfile "%~dp0..\dist\LuxReplay-Portable-%VER%.zip" SHA256
 exit /b 0

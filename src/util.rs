@@ -32,10 +32,10 @@ pub fn local_now() -> LocalTime {
 }
 
 impl LocalTime {
-    /// "LuxReplay 2026-12-19 00-45-12" (no characters Windows forbids in file names)
-    pub fn file_stem(&self) -> String {
+    /// "<prefix> 2026-12-19 00-45-12" (no characters Windows forbids in file names)
+    pub fn file_stem(&self, prefix: &str) -> String {
         format!(
-            "LuxReplay {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+            "{prefix} {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
             self.year, self.month, self.day, self.hour, self.minute, self.second
         )
     }
@@ -72,7 +72,7 @@ mod tests {
     #[test]
     fn names() {
         let t = LocalTime { year: 2026, month: 12, day: 9, hour: 0, minute: 5, second: 7, millis: 42 };
-        assert_eq!(t.file_stem(), "LuxReplay 2026-12-09 00-05-07");
+        assert_eq!(t.file_stem("LuxReplay"), "LuxReplay 2026-12-09 00-05-07");
         assert_eq!(t.clock(), "00:05:07.042");
         assert_eq!(fmt_mmss(90), "1:30");
         assert_eq!(fmt_mmss(300), "5:00");

@@ -5,7 +5,7 @@
 ; dist\LuxReplay-Setup-<version>.exe
 
 #ifndef AppVersion
-  #define AppVersion "1.1.2"
+  #define AppVersion "1.2.0-beta.1"
 #endif
 
 [Setup]
@@ -53,6 +53,17 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
 
 [Files]
 Source: "..\target\release\LuxReplay.exe"; DestDir: "{app}"; Flags: ignoreversion
+; FFmpeg: the four libraries LuxReplay loads, and their licence (GPL).
+Source: "..\third_party\ffmpeg\bin\*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\third_party\ffmpeg\LICENSE.txt"; DestDir: "{app}"; DestName: "FFmpeg-LICENSE.txt"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+
+[InstallDelete]
+; Libraries of an older FFmpeg carry another number in their name and would stay behind.
+Type: files; Name: "{app}\avcodec-*.dll"
+Type: files; Name: "{app}\avformat-*.dll"
+Type: files; Name: "{app}\avutil-*.dll"
+Type: files; Name: "{app}\swresample-*.dll"
 
 [Icons]
 Name: "{autoprograms}\LuxReplay"; Filename: "{app}\LuxReplay.exe"

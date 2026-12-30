@@ -36,7 +36,7 @@ impl Pacer {
     }
 
     fn grid(&self, base: i64, k: i64) -> i64 {
-        base + (k as i128 * HNS as i128 / self.fps as i128) as i64
+        base + (k as i128 * HNS as i128).div_euclid(self.fps as i128) as i64
     }
 
     /// The timestamp for the next output frame if one is due at `now` (same clock as `pts`).
@@ -56,6 +56,15 @@ impl Pacer {
             }
         }
         Some(t)
+    }
+
+    /// Number of the frame `peek` returned; `time_of` turns it back into its timestamp.
+    pub fn index(&self) -> i64 {
+        self.k
+    }
+
+    pub fn time_of(&self, k: i64) -> i64 {
+        self.grid(self.base.unwrap_or(0), k)
     }
 
     pub fn advance(&mut self) {

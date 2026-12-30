@@ -2,12 +2,11 @@
 #![allow(non_snake_case)]
 
 mod config;
-mod h264;
+mod encopts;
 mod hdr;
 mod hotkey;
 mod logger;
 mod mixer;
-mod mux;
 mod pacer;
 mod ring;
 mod util;
@@ -21,15 +20,25 @@ mod capture;
 #[cfg(windows)]
 mod encoder;
 #[cfg(windows)]
+mod ffmpeg;
+#[cfg(windows)]
 mod folderpick;
+#[cfg(windows)]
+mod mux;
 #[cfg(windows)]
 mod pipeline;
 #[cfg(windows)]
 mod settings;
+#[cfg(windows)]
+mod system;
 mod startup;
 
 #[cfg(windows)]
 fn main() {
+    if let Err(e) = ffmpeg::load() {
+        app::fatal(&e);
+        return;
+    }
     if std::env::args().any(|a| a == "--settings") {
         settings::run();
     } else {

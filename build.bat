@@ -9,7 +9,7 @@ set "RC=%errorlevel%"
 
 echo.
 rem Opened by double-clicking? Then keep the window open so the messages can be read.
-if not defined LUXREPLAY_NOPAUSE echo %cmdcmdline% | find /i "/c" >nul && pause
+if not defined LUXREPLAY_NOPAUSE echo %cmdcmdline% | "%SystemRoot%\System32\find.exe" /i "/c" >nul && pause
 exit /b %RC%
 
 :main
@@ -20,6 +20,14 @@ if errorlevel 1 (
 )
 rem Always build the project this file lives in, whatever folder it was started from.
 pushd "%~dp0"
+rem FFmpeg is downloaded once (pinned version, checksum verified).
+powershell -NoProfile -ExecutionPolicy Bypass -File "tools\get-ffmpeg.ps1"
+if errorlevel 1 (
+    popd
+    echo.
+    echo Could not get FFmpeg.
+    exit /b 1
+)
 cargo build --release
 set "BUILD_RC=%errorlevel%"
 popd
@@ -29,5 +37,5 @@ if not "%BUILD_RC%"=="0" (
     exit /b 1
 )
 echo.
-echo Done: target\release\LuxReplay.exe
+echo Done: target\release\LuxReplay.exe  (needs the four FFmpeg DLLs next to it)
 exit /b 0

@@ -1,19 +1,18 @@
-//! Game/desktop audio: WASAPI loopback capture of the default output device, encoded to
-//! AAC with the built-in Media Foundation encoder. Costs next to nothing (one small thread
-//! that wakes every few milliseconds).
+//! Game/desktop audio: WASAPI loopback capture of the default output device plus the microphone, mixed
+//! and encoded with the chosen FFmpeg audio encoder. Costs next to nothing (one small thread that
+//! wakes every few milliseconds).
 
-use crate::config::AUDIO_BITRATE;
-use crate::mixer::{Mixer, Src, CHUNK, RATE as MIX_RATE};
+use crate::ffmpeg::AudioEnc;
+use crate::mixer::{Mixer, Src, RATE as MIX_RATE};
 use crate::pipeline::Shared;
 use crate::ring::{Packet, HNS};
 use bytes::Bytes;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::{w, Result, GUID};
+use windows::core::{w, Result as WinResult};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Media::Audio::*;
-use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
@@ -22,108 +21,8 @@ use windows::Win32::System::Threading::{
 
 const RATE: i64 = 48_000;
 const CHANNELS: u32 = 2;
-const BYTES_PER_FRAME: usize = 4; // 16-bit stereo
-
-/// CLSID of the Microsoft AAC encoder MFT (CLSID_AACMFTEncoder).
-const CLSID_AAC_ENCODER: GUID = GUID::from_u128(0x93af0c51_2275_45d2_a35b_f2ba21caed00);
-
-struct AacEncoder {
-    mft: IMFTransform,
-    out_size: u32,
-}
-
-impl AacEncoder {
-    fn new() -> Result<Self> {
-        unsafe {
-            let mft: IMFTransform = CoCreateInstance(&CLSID_AAC_ENCODER, None, CLSCTX_INPROC_SERVER)?;
-
-            let out = MFCreateMediaType()?;
-            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
-            out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
-            out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, CHANNELS)?;
-            out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_BITRATE / 8)?;
-            out.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?; // raw AAC, no ADTS headers
-            out.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
-            mft.SetOutputType(0, &out, 0)?;
-
-            let inp = MFCreateMediaType()?;
-            inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-            inp.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
-            inp.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            inp.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
-            inp.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, CHANNELS)?;
-            inp.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, BYTES_PER_FRAME as u32)?;
-            inp.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE as u32 * BYTES_PER_FRAME as u32)?;
-            mft.SetInputType(0, &inp, 0)?;
-
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            let info = mft.GetOutputStreamInfo(0)?;
-            Ok(AacEncoder { mft, out_size: info.cbSize.max(4096) })
-        }
-    }
-
-    /// Feed PCM, collect any finished AAC frames.
-    /// `pts` is the stream position of the first PCM frame in `pcm`, in 100 ns units.
-    fn encode(&mut self, pcm: &[u8], pts: i64, out: &mut Vec<Vec<u8>>) -> Result<()> {
-        unsafe {
-            let buffer = MFCreateMemoryBuffer(pcm.len() as u32)?;
-            let mut ptr = std::ptr::null_mut();
-            buffer.Lock(&mut ptr, None, None)?;
-            std::ptr::copy_nonoverlapping(pcm.as_ptr(), ptr, pcm.len());
-            buffer.Unlock()?;
-            buffer.SetCurrentLength(pcm.len() as u32)?;
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buffer)?;
-            // The Microsoft AAC encoder rejects samples without a timestamp (0xC00D36C8).
-            sample.SetSampleTime(pts)?;
-            sample.SetSampleDuration((pcm.len() / BYTES_PER_FRAME) as i64 * HNS / RATE)?;
-
-            match self.mft.ProcessInput(0, &sample, 0) {
-                Ok(()) => {}
-                Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                    self.drain(out)?;
-                    self.mft.ProcessInput(0, &sample, 0)?;
-                }
-                Err(e) => return Err(e),
-            }
-            self.drain(out)
-        }
-    }
-
-    unsafe fn drain(&mut self, out: &mut Vec<Vec<u8>>) -> Result<()> {
-        loop {
-            let s = MFCreateSample()?;
-            s.AddBuffer(&MFCreateMemoryBuffer(self.out_size)?)?;
-            let mut buf = MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: std::mem::ManuallyDrop::new(Some(s)),
-                dwStatus: 0,
-                pEvents: std::mem::ManuallyDrop::new(None),
-            };
-            let mut status = 0u32;
-            let r = self.mft.ProcessOutput(0, std::slice::from_mut(&mut buf), &mut status);
-            let sample = std::mem::ManuallyDrop::take(&mut buf.pSample);
-            let _events = std::mem::ManuallyDrop::take(&mut buf.pEvents);
-            match r {
-                Ok(()) => {
-                    if let Some(sample) = sample {
-                        let media = sample.ConvertToContiguousBuffer()?;
-                        let mut ptr = std::ptr::null_mut();
-                        let mut len = 0u32;
-                        media.Lock(&mut ptr, None, Some(&mut len))?;
-                        out.push(std::slice::from_raw_parts(ptr, len as usize).to_vec());
-                        media.Unlock()?;
-                    }
-                }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
-                Err(e) => return Err(e),
-            }
-        }
-    }
-}
+const BYTES_PER_FRAME: usize = 8; // 32-bit float stereo
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 
 struct MmcssGuard {
     handle: Option<HANDLE>,
@@ -204,19 +103,19 @@ struct Source {
 }
 
 impl Source {
-    unsafe fn open(loopback: bool) -> Result<Source> {
+    unsafe fn open(loopback: bool) -> WinResult<Source> {
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = enumerator.GetDefaultAudioEndpoint(if loopback { eRender } else { eCapture }, eConsole)?;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
 
-        // Ask the audio engine to hand us 48 kHz / 16-bit / stereo whatever the device runs at.
+        // Ask the audio engine to hand us 48 kHz / 32-bit float / stereo whatever the device runs at.
         let fmt = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
+            wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
             nChannels: CHANNELS as u16,
             nSamplesPerSec: RATE as u32,
             nAvgBytesPerSec: RATE as u32 * BYTES_PER_FRAME as u32,
             nBlockAlign: BYTES_PER_FRAME as u16,
-            wBitsPerSample: 16,
+            wBitsPerSample: 32,
             cbSize: 0,
         };
         let mut flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -243,7 +142,7 @@ impl Source {
     }
 
     /// Move everything the device has captured so far into the mixer.
-    unsafe fn drain(&self, which: Src, mixer: &mut Mixer, base: i64) -> Result<()> {
+    unsafe fn drain(&self, which: Src, mixer: &mut Mixer, base: i64) -> WinResult<()> {
         loop {
             if self.capture.GetNextPacketSize()? == 0 {
                 return Ok(());
@@ -259,7 +158,7 @@ impl Source {
                 mixer.push(which, ts_frame, frames as usize, None);
             } else {
                 let bytes = std::slice::from_raw_parts(data, frames as usize * BYTES_PER_FRAME);
-                let pcm: Vec<i16> = bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+                let pcm: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
                 mixer.push(which, ts_frame, frames as usize, Some(&pcm));
             }
             self.capture.ReleaseBuffer(frames)?;
@@ -282,11 +181,12 @@ pub fn now_hns() -> i64 {
     (c as i128 * HNS as i128 / f.max(1) as i128) as i64
 }
 
-fn run_session(shared: &Shared, stop: &AtomicBool) -> Result<()> {
+fn run_session(shared: &Shared, stop: &AtomicBool) -> Result<(), String> {
     unsafe {
-        let desktop = Source::open(true)?;
-        let mut aac = AacEncoder::new()?;
-        crate::log!("audio: loopback capture running, AAC encoder ready");
+        let mut enc = AudioEnc::open(shared.audio_encoder, MIX_RATE as u32, shared.audio_kbps)?;
+        *shared.audio_params.lock().unwrap() = Some(enc.params()?);
+        let desktop = Source::open(true).map_err(|e| e.to_string())?;
+        crate::log!("audio: loopback capture running, {} ready", shared.audio_encoder.label());
         shared.audio_ok.store(true, Ordering::Relaxed);
 
         // The microphone is optional: if it can't be opened (no mic, or Windows' microphone
@@ -296,9 +196,7 @@ fn run_session(shared: &Shared, stop: &AtomicBool) -> Result<()> {
 
         let base = now_hns();
         let mut mixer = Mixer::new();
-        let mut pts_origin: i64 = 0; // frame index the first AAC frame of this stretch corresponds to
-        let mut aac_out: i64 = 0;
-        let mut encoded: Vec<Vec<u8>> = Vec::new();
+        let mut packets = 0u64;
         // Wait this long past a moment before mixing it, so late packets from either device
         // have arrived. Costs nothing but delays the newest 100 ms of audio.
         let margin = MIX_RATE / 10;
@@ -307,7 +205,7 @@ fn run_session(shared: &Shared, stop: &AtomicBool) -> Result<()> {
             std::thread::sleep(Duration::from_millis(10));
 
             mixer.set_mic_gain(shared.mic_boost_percent.load(Ordering::Relaxed) as f32 / 100.0);
-            desktop.drain(Src::Desktop, &mut mixer, base)?;
+            desktop.drain(Src::Desktop, &mut mixer, base).map_err(|e| e.to_string())?;
 
             if shared.mic_enabled {
                 if mic.is_none() && Instant::now() >= mic_retry_at {
@@ -346,26 +244,26 @@ fn run_session(shared: &Shared, stop: &AtomicBool) -> Result<()> {
                 // just start a fresh stretch (the old audio is stale by now anyway).
                 shared.audio.lock().unwrap().clear();
                 mixer.skip_to(target);
-                pts_origin = target;
-                aac_out = 0;
             }
             while let Some((start, pcm)) = mixer.next_chunk(target) {
-                aac.encode(&pcm, start * HNS / MIX_RATE, &mut encoded)?;
-                for frame in encoded.drain(..) {
-                    let pts = base + (pts_origin + aac_out * CHUNK) * HNS / MIX_RATE;
-                    if aac_out == 0 && pts_origin == 0 {
-                        crate::log!("audio: first AAC frame encoded ({} bytes)", frame.len());
-                    }
-                    aac_out += 1;
-                    shared.audio.lock().unwrap().push(Packet { pts, data: Bytes::from(frame), key: true });
-                }
+                enc.encode(&pcm, start, |e| {
+                    packets += 1;
+                    let pts = base + e.pts * HNS / MIX_RATE;
+                    shared.audio.lock().unwrap().push(Packet {
+                        pts,
+                        dts: pts,
+                        duration: e.duration,
+                        data: Bytes::copy_from_slice(e.data),
+                        key: true,
+                    });
+                })?;
             }
         }
         desktop.stop();
         if let Some(m) = mic {
             m.stop();
         }
-        crate::log!("audio: stopped after {} AAC frames", aac_out);
+        crate::log!("audio: stopped after {} packets", packets);
         Ok(())
     }
 }

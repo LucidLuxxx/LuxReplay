@@ -1,17 +1,18 @@
 //! Ties capture -> encoder -> ring buffers together and writes clips on demand.
 
 use crate::audio;
-use crate::capture::{self, Capture, FrameJob, Nv12Pool, SendCom, Stats, MAX_INFLIGHT};
-use crate::config::{Config, AUDIO_BITRATE};
+use crate::capture::{self, Capture, FrameJob, SendCom, Stats, SPARE_SLOTS};
+use crate::config::Config;
 use crate::encoder::VideoEncoder;
-use crate::h264::{convert_annexb, split_annexb, ParamSets};
-use crate::mux::{self, AudioParams, VideoParams};
+use crate::encopts::{AudioEncoder, RecordFormat};
+use crate::ffmpeg::CodecParams;
+use crate::mux;
 use crate::pacer::Pacer;
 use crate::ring::{AudioRing, Packet, VideoRing, HNS};
 use bytes::Bytes;
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -99,10 +100,14 @@ impl Drop for MmcssGuard {
 pub struct Shared {
     pub video: Mutex<VideoRing>,
     pub audio: Mutex<AudioRing>,
-    pub params: Mutex<Option<ParamSets>>,
-    pub width: u32,
-    pub height: u32,
+    pub video_params: Arc<CodecParams>,
+    /// Known once the audio thread has opened its encoder.
+    pub audio_params: Mutex<Option<Arc<CodecParams>>>,
+    pub audio_encoder: AudioEncoder,
+    pub audio_kbps: u32,
     pub fps: u32,
+    /// Why the encode thread gave up, if it did (GPU driver reset, encoder error, ...).
+    pub failure: Mutex<Option<String>>,
     pub audio_enabled: bool,
     pub audio_ok: AtomicBool,
     pub mic_enabled: bool,
@@ -114,7 +119,7 @@ pub struct Shared {
 pub struct SaveInfo {
     pub seconds: f64,
     pub bytes: u64,
-    /// AAC frames that went into the file (0 = the clip has no sound).
+    /// Audio packets that went into the file (0 = the clip has no sound).
     pub audio_frames: usize,
     /// Whether audio recording is switched on in the settings.
     pub audio_wanted: bool,
@@ -139,25 +144,26 @@ impl Pipeline {
     pub fn start(cfg: &Config) -> Result<Pipeline, String> {
         let src = capture::open_source(cfg.monitor, cfg.gpu_priority).map_err(|e| format!("screen capture setup failed: {e}"))?;
         let (w, h) = cfg.output_size(src.native.0, src.native.1);
-        let bitrate = cfg.video_bitrate(w, h);
-        let encoder = VideoEncoder::new(&src.gpu.device, w, h, cfg.fps, bitrate).map_err(|e| format!("{e}"))?;
+        let (encoder, encoder_warning) = VideoEncoder::open_or_fallback(&src.gpu, w, h, cfg.fps, &cfg.encoder_settings())?;
         let summary = format!(
-            "{}x{} @ {} fps, {:.1} Mbps, encoder: {}, GPU: {}",
+            "{}x{} @ {} fps, encoder: {}, {}, GPU: {}",
             w,
             h,
             cfg.fps,
-            bitrate as f64 / 1e6,
-            encoder.name,
+            encoder.name(),
+            encoder.settings.rate_control.label(),
             src.adapter_name
         );
         crate::log!("pipeline: {} (capturing {}x{})", summary, src.native.0, src.native.1);
 
         let shared = Arc::new(Shared {
-            video: Mutex::new(VideoRing::new(cfg.replay_seconds)),
-            audio: Mutex::new(AudioRing::new(cfg.replay_seconds)),
-            params: Mutex::new(None),
-            width: w,
-            height: h,
+            video: Mutex::new(VideoRing::new(cfg.replay_seconds, cfg.video_memory_bytes())),
+            audio: Mutex::new(AudioRing::new(cfg.replay_seconds, cfg.max_gop_secs())),
+            video_params: encoder.params.clone(),
+            audio_params: Mutex::new(None),
+            audio_encoder: cfg.audio_encoder,
+            audio_kbps: cfg.audio_bitrate_kbps,
+            failure: Mutex::new(None),
             fps: cfg.fps,
             audio_enabled: cfg.capture_audio,
             audio_ok: AtomicBool::new(false),
@@ -166,11 +172,10 @@ impl Pipeline {
             mic_boost_percent: AtomicU32::new(cfg.mic_boost_percent),
         });
         let stop = Arc::new(AtomicBool::new(false));
-        let inflight = Arc::new(AtomicUsize::new(0));
 
-        let audio_thread = if cfg.capture_audio { Some(audio::spawn(shared.clone(), stop.clone())) } else { None };
 
-        let (tx, rx) = sync_channel::<FrameJob>(MAX_INFLIGHT + 3);
+        let slots = encoder.settings.frames_held() + SPARE_SLOTS;
+        let (tx, rx) = sync_channel::<FrameJob>(slots);
         let tone = if cfg.hdr_to_sdr {
             src.hdr.map(|h| {
                 let white = if cfg.hdr_paper_white_nits > 0 { cfg.hdr_paper_white_nits as f32 } else { h.sdr_white_nits };
@@ -180,22 +185,22 @@ impl Pipeline {
             None
         };
         let stats = Arc::new(Stats::default());
-        let cap = Capture::start(&src, (w, h), cfg.fps, cfg.capture_cursor, tone, tx, inflight.clone(), stats.clone())
+        let cap = Capture::start(&src, (w, h), cfg.fps, cfg.capture_cursor, tone, slots, tx, stats.clone())
             .map_err(|e| format!("could not start capture: {e}"))?;
-        let warning = cap.warning.clone();
+        let warning = encoder_warning.or_else(|| cap.warning.clone());
         let summary = match (&src.hdr, tone.is_some()) {
             (Some(h), true) => format!("{summary}, HDR->SDR (white {:.0} nits, peak {:.0})", h.sdr_white_nits, h.peak_nits),
             (Some(_), false) => format!("{summary}, HDR monitor (conversion off)"),
             _ => summary,
         };
 
-        let nv12 = cap.nv12.clone();
         let enc = SendCom(encoder);
-        let (sh, st, inf, stt) = (shared.clone(), stop.clone(), inflight.clone(), stats.clone());
+        let (sh, st, stt) = (shared.clone(), stop.clone(), stats.clone());
         let encode_thread = std::thread::Builder::new()
             .name("encode".into())
-            .spawn(move || encode_loop(enc, rx, nv12, sh, st, inf, stt))
+            .spawn(move || encode_loop(enc, rx, sh, st, stt))
             .map_err(|e| e.to_string())?;
+        let audio_thread = cfg.capture_audio.then(|| audio::spawn(shared.clone(), stop.clone()));
 
         Ok(Pipeline {
             shared,
@@ -217,31 +222,29 @@ impl Pipeline {
         self.shared.mic_boost_percent.store(percent, Ordering::Relaxed);
     }
 
-    pub fn set_window(&self, secs: u32) {
-        self.shared.video.lock().unwrap().set_window(secs);
-        self.shared.audio.lock().unwrap().set_window(secs);
+    /// Recording stopped by itself; the caller should start a new pipeline.
+    pub fn failure(&self) -> Option<String> {
+        self.shared.failure.lock().unwrap().clone()
     }
 
-    pub fn save(&self, secs: u32, path: &Path) -> Result<SaveInfo, String> {
+    pub fn set_limits(&self, cfg: &Config) {
+        self.shared.video.lock().unwrap().set_limits(cfg.replay_seconds, cfg.video_memory_bytes());
+        self.shared.audio.lock().unwrap().set_window(cfg.replay_seconds);
+    }
+
+    pub fn save(&self, secs: u32, format: RecordFormat, path: &Path) -> Result<SaveInfo, String> {
+        self.wait_until_encoded(audio::now_hns());
         let video = self.shared.video.lock().unwrap().snapshot(secs);
         if video.len() < 2 {
             return Err("the buffer is still empty — try again in a few seconds".into());
         }
         let start = video[0].pts;
         let audio = if self.shared.audio_enabled {
-            let frame = 1024 * HNS / 48_000;
-            self.shared.audio.lock().unwrap().snapshot_from(start - frame)
+            self.shared.audio.lock().unwrap().snapshot_from(start)
         } else {
             Vec::new()
         };
-        let params = self
-            .shared
-            .params
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| "the encoder has not produced a keyframe yet".to_string())?;
-        let vp = VideoParams { width: self.shared.width, height: self.shared.height, fps: self.shared.fps, params };
+        let ap = self.shared.audio_params.lock().unwrap().clone();
         let seconds = (video.last().unwrap().pts - start) as f64 / HNS as f64;
         crate::log!(
             "save: {} video packets [{} .. {}], {} audio frames [{} .. {}], audio enabled={}, audio running={}",
@@ -254,12 +257,25 @@ impl Pipeline {
             self.shared.audio_enabled,
             self.shared.audio_ok.load(Ordering::Relaxed)
         );
-        let ap = AudioParams { bitrate: AUDIO_BITRATE };
-        mux::write_mp4(path, &video, &vp, if audio.is_empty() { None } else { Some((&audio, &ap)) })?;
+        let sound = ap.as_deref().filter(|_| !audio.is_empty()).map(|p| (&audio[..], p));
+        mux::write_clip(path, format, &video, self.shared.fps, &self.shared.video_params, sound)?;
         let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         Ok(SaveInfo { seconds, bytes, audio_frames: audio.len(), audio_wanted: self.shared.audio_enabled,
             mic_missing: self.shared.mic_enabled && !self.shared.mic_ok.load(Ordering::Relaxed),
         })
+    }
+
+    /// Encoders hand out a frame only after seeing some of the following ones (B-frames, look-ahead,
+    /// frame threads). Give them a moment, so the clip really ends when the key was pressed.
+    fn wait_until_encoded(&self, pressed: i64) {
+        let give_up = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < give_up && self.failure().is_none() {
+            match self.shared.video.lock().unwrap().newest_pts() {
+                Some(newest) if newest < pressed => {}
+                _ => return,
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub fn stop(mut self) {
@@ -276,10 +292,6 @@ impl Pipeline {
     }
 }
 
-fn dec(counter: &AtomicUsize, n: usize) {
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(n)));
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FrameChoice {
     Previous,
@@ -288,7 +300,7 @@ enum FrameChoice {
 
 fn closest_frame(
     previous_pts: Option<i64>,
-    pending: &[capture::FrameJob],
+    pending: impl Iterator<Item = i64>,
     tick: i64,
 ) -> Option<FrameChoice> {
     let mut best: Option<((u64, bool, i64), FrameChoice)> = None;
@@ -301,8 +313,8 @@ fn closest_frame(
     if let Some(pts) = previous_pts {
         consider(pts, FrameChoice::Previous);
     }
-    for (index, job) in pending.iter().enumerate() {
-        consider(job.pts, FrameChoice::Pending(index));
+    for (index, pts) in pending.enumerate() {
+        consider(pts, FrameChoice::Pending(index));
     }
     best.map(|(_, choice)| choice)
 }
@@ -310,10 +322,8 @@ fn closest_frame(
 fn encode_loop(
     enc: SendCom<VideoEncoder>,
     rx: Receiver<FrameJob>,
-    nv12: Arc<Nv12Pool>,
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
-    inflight: Arc<AtomicUsize>,
     stats: Arc<Stats>,
 ) {
     let thread_priority = unsafe {
@@ -329,11 +339,13 @@ fn encode_loop(
     let mut stats_prev = [0u64; 6];
     let mut stats_frames_prev = 0u64;
     let mut enc = enc.0;
-    let mut outs = Vec::new();
     let mut incoming: Vec<FrameJob> = Vec::new(); // reused every tick instead of allocating a new Vec
     let mut pending: VecDeque<FrameJob> = VecDeque::new();
     let mut frames_out = 0u64;
-    let mut checked_header = false;
+    let fail = |what: &str, e: String| {
+        crate::log!("{}: {}", what, e);
+        *shared.failure.lock().unwrap() = Some(e);
+    };
 
     // Output stays on the CFR grid; its two-frame delay gives capture time to deliver candidates.
     let mut pacer = Pacer::new(shared.fps);
@@ -360,16 +372,10 @@ fn encode_loop(
             pending.push_back(j);
         }
 
-        if let Err(e) = enc.pump(&mut outs) {
-            crate::log!("encoder error while reading output: {}", e);
-            break;
-        }
         let now = crate::audio::now_hns();
-        while enc.wants_input() {
-            let Some(t) = pacer.peek(now) else { break };
-            let pending_slice = pending.make_contiguous();
+        while let Some(t) = pacer.peek(now) {
             let Some(choice) =
-                closest_frame(last_frame.as_ref().map(|job| job.pts), pending_slice, t)
+                closest_frame(last_frame.as_ref().map(|job| job.pts), pending.iter().map(|j| j.pts), t)
             else {
                 break;
             };
@@ -378,7 +384,6 @@ fn encode_loop(
                     let pts = last_frame.as_ref().unwrap().pts;
                     while pending.front().map_or(false, |frame| frame.pts <= pts) {
                         pending.pop_front();
-                        dec(&inflight, 1);
                         stats.superseded.fetch_add(1, Ordering::Relaxed);
                     }
                     last_frame.as_ref().unwrap()
@@ -386,18 +391,28 @@ fn encode_loop(
                 FrameChoice::Pending(index) => {
                     for _ in 0..index {
                         pending.pop_front();
-                        dec(&inflight, 1);
                         stats.superseded.fetch_add(1, Ordering::Relaxed);
                     }
                     let selected = pending.pop_front().unwrap();
-                    if last_frame.replace(selected).is_some() {
-                        dec(&inflight, 1);
-                    }
+                    last_frame = Some(selected);
                     last_frame.as_ref().unwrap()
                 }
             };
-            if let Err(e) = enc.feed(&nv12.textures[job.slot], t) {
-                crate::log!("encoder rejected a frame: {}", e);
+            let result = enc.feed(&job.slot, pacer.index(), |p| {
+                if frames_out == 0 {
+                    crate::log!("encoder produced its first frame ({} bytes, keyframe={})", p.data.len(), p.key);
+                }
+                frames_out += 1;
+                shared.video.lock().unwrap().push(Packet {
+                    pts: pacer.time_of(p.pts),
+                    dts: pacer.time_of(p.dts),
+                    duration: 1,
+                    data: Bytes::copy_from_slice(p.data),
+                    key: p.key,
+                });
+            });
+            if let Err(e) = result {
+                fail("encoding stopped", e);
                 break 'run;
             }
             if job.pts == last_fed_src {
@@ -405,10 +420,6 @@ fn encode_loop(
             }
             last_fed_src = job.pts;
             pacer.advance();
-        }
-        if let Err(e) = enc.pump(&mut outs) {
-            crate::log!("encoder error while reading output: {}", e);
-            break;
         }
 
         if crate::logger::enabled() && stats_at.elapsed() >= Duration::from_secs(10) {
@@ -437,49 +448,8 @@ fn encode_loop(
             stats_frames_prev = frames_out;
             stats_at = Instant::now();
         }
-
-        for f in outs.drain(..) {
-            frames_out += 1;
-            let au = convert_annexb(&f.data);
-            if let (Some(sps), Some(pps)) = (au.sps, au.pps) {
-                *shared.params.lock().unwrap() = Some(ParamSets { sps, pps });
-            }
-            if !checked_header {
-                checked_header = true;
-                if shared.params.lock().unwrap().is_none() {
-                    if let Some(h) = enc.sequence_header() {
-                        let mut sps = None;
-                        let mut pps = None;
-                        for n in split_annexb(&h) {
-                            match n[0] & 0x1f {
-                                7 => sps = Some(n.to_vec()),
-                                8 => pps = Some(n.to_vec()),
-                                _ => {}
-                            }
-                        }
-                        if let (Some(sps), Some(pps)) = (sps, pps) {
-                            *shared.params.lock().unwrap() = Some(ParamSets { sps, pps });
-                        }
-                    }
-                }
-                crate::log!(
-                    "encoder produced its first frame ({} bytes, keyframe={}, parameter sets known={})",
-                    f.data.len(),
-                    au.key || f.clean_point,
-                    shared.params.lock().unwrap().is_some()
-                );
-            }
-            if au.avcc.is_empty() {
-                continue;
-            }
-            shared.video.lock().unwrap().push(Packet {
-                pts: f.pts,
-                data: Bytes::from(au.avcc),
-                key: au.key || f.clean_point,
-            });
-        }
     }
-    enc.shutdown();
+    drop(enc);
     crate::log!("encode thread finished ({} frames encoded)", frames_out);
 }
 
@@ -492,25 +462,12 @@ mod tests {
         for fps in [30, 60, 120] {
             let interval = crate::ring::HNS / fps;
             let tick = 20 * interval;
-            let pending = [
-                capture::FrameJob {
-                    slot: 0,
-                    pts: tick - interval / 5,
-                },
-                capture::FrameJob {
-                    slot: 1,
-                    pts: tick + interval / 2,
-                },
-                capture::FrameJob {
-                    slot: 2,
-                    pts: tick + interval,
-                },
-            ];
-            assert_eq!(closest_frame(None, &pending, tick), Some(FrameChoice::Pending(0)), "{fps} fps");
+            let pending = [tick - interval / 5, tick + interval / 2, tick + interval];
+            assert_eq!(closest_frame(None, pending.into_iter(), tick), Some(FrameChoice::Pending(0)), "{fps} fps");
 
             let previous = tick - interval / 3;
             assert_eq!(
-                closest_frame(Some(previous), &pending[1..], tick),
+                closest_frame(Some(previous), pending[1..].iter().copied(), tick),
                 Some(FrameChoice::Previous),
                 "{fps} fps should repeat the closest earlier capture"
             );

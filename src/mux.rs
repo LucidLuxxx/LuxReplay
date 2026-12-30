@@ -1,165 +1,126 @@
-//! Writes already-encoded packets straight into an MP4. No re-encoding, so a save
-//! costs one pass of disk writes and almost no CPU.
+//! Writes already-encoded packets into a file of the chosen format. No re-encoding, so a save costs
+//! one pass of disk writes and almost no CPU.
 
-use crate::h264::ParamSets;
+use crate::encopts::RecordFormat;
+use crate::ffmpeg::{CodecParams, Muxer};
 use crate::ring::{Packet, HNS};
-use mp4::{
-    AacConfig, AudioObjectType, AvcConfig, ChannelConfig, MediaConfig, Mp4Config, Mp4Sample, Mp4Writer, SampleFreqIndex,
-    TrackConfig, TrackType,
-};
-use std::fs::File;
-use std::io::BufWriter;
 use std::path::Path;
 
-pub const VIDEO_TIMESCALE: u32 = 90_000;
-pub const AUDIO_RATE: u32 = 48_000;
-pub const AAC_FRAME: u32 = 1024;
+pub const AUDIO_RATE: i64 = 48_000;
 
-pub struct VideoParams {
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-    pub params: ParamSets,
+/// 100 ns units -> frames or samples, rounded to the nearest.
+fn units(hns: i64, per_second: i64) -> i64 {
+    (hns as i128 * per_second as i128 + HNS as i128 / 2).div_euclid(HNS as i128) as i64
 }
 
-pub struct AudioParams {
-    pub bitrate: u32,
-}
-
-fn err<E: std::fmt::Display>(e: E) -> String {
-    e.to_string()
-}
-
-fn video_ticks(rel_hns: i64) -> u64 {
-    ((rel_hns.max(0) as i128 * VIDEO_TIMESCALE as i128 + HNS as i128 / 2) / HNS as i128) as u64
-}
-
-pub fn write_mp4(
+pub fn write_clip(
     path: &Path,
+    format: RecordFormat,
     video: &[Packet],
-    vp: &VideoParams,
-    audio: Option<(&[Packet], &AudioParams)>,
+    fps: u32,
+    vp: &CodecParams,
+    audio: Option<(&[Packet], &CodecParams)>,
 ) -> Result<(), String> {
     if video.is_empty() || !video[0].key {
         return Err("nothing to save yet (no keyframe in the buffer)".into());
     }
-    if vp.params.sps.len() < 4 || vp.params.pps.is_empty() {
-        return Err("encoder never reported its parameter sets".into());
-    }
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(err)?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     }
-    let file = File::create(path).map_err(err)?;
-    let config = Mp4Config {
-        major_brand: "isom".parse().map_err(err)?,
-        minor_version: 512,
-        compatible_brands: vec![
-            "isom".parse().map_err(err)?,
-            "iso2".parse().map_err(err)?,
-            "avc1".parse().map_err(err)?,
-            "mp41".parse().map_err(err)?,
-        ],
-        timescale: 1000,
-    };
-    let mut w = Mp4Writer::write_start(BufWriter::with_capacity(1 << 20, file), &config).map_err(err)?;
-
-    w.add_track(&TrackConfig {
-        track_type: TrackType::Video,
-        timescale: VIDEO_TIMESCALE,
-        language: "und".into(),
-        media_conf: MediaConfig::AvcConfig(AvcConfig {
-            width: vp.width as u16,
-            height: vp.height as u16,
-            seq_param_set: vp.params.sps.clone(),
-            pic_param_set: vp.params.pps.clone(),
-        }),
-    })
-    .map_err(err)?;
-    let has_audio = audio.map(|(a, _)| !a.is_empty()).unwrap_or(false);
-    if let (true, Some((_, ap))) = (has_audio, audio) {
-        w.add_track(&TrackConfig {
-            track_type: TrackType::Audio,
-            timescale: AUDIO_RATE,
-            language: "und".into(),
-            media_conf: MediaConfig::AacConfig(AacConfig {
-                bitrate: ap.bitrate,
-                profile: AudioObjectType::AacLowComplexity,
-                freq_index: SampleFreqIndex::Freq48000,
-                chan_conf: ChannelConfig::Stereo,
-            }),
-        })
-        .map_err(err)?;
+    let r = write(path, format, video, fps, vp, audio);
+    if r.is_err() {
+        remove_partial(path, format);
     }
+    r
+}
 
-    let base = video[0].pts;
-    // Video samples with durations derived from real timestamps (WGC only delivers
-    // frames when the screen changes, so spacing is not always constant).
-    let vticks: Vec<u64> = video.iter().map(|p| video_ticks(p.pts - base)).collect();
-    let nominal = (VIDEO_TIMESCALE / vp.fps.max(1)).max(1);
-    let vsample = |i: usize| -> Mp4Sample {
-        let dur = if i + 1 < video.len() { (vticks[i + 1].saturating_sub(vticks[i])).max(1) as u32 } else { nominal };
-        Mp4Sample {
-            start_time: vticks[i],
-            duration: dur,
-            rendering_offset: 0,
-            is_sync: video[i].key,
-            bytes: video[i].data.clone(),
+/// Don't leave a broken file behind, e.g. when the disk is full.
+fn remove_partial(path: &Path, format: RecordFormat) {
+    let _ = std::fs::remove_file(path);
+    if format == RecordFormat::Hls {
+        let stem = path.with_extension("").to_string_lossy().into_owned();
+        for n in 0.. {
+            if std::fs::remove_file(format!("{stem}_{n:03}.ts")).is_err() {
+                break;
+            }
         }
-    };
+    }
+}
 
-    // Audio starts at the first frame that overlaps the video start.
-    let audio_frames: &[Packet] = match audio {
-        Some((a, _)) if has_audio => {
-            let frame_hns = AAC_FRAME as i64 * HNS / AUDIO_RATE as i64;
-            let first = a.iter().position(|p| p.pts + frame_hns > base).unwrap_or(a.len());
-            &a[first..]
-        }
-        _ => &[],
-    };
-    let audio_time = |i: usize| -> i64 { audio_frames[i].pts - base };
+fn write(
+    path: &Path,
+    format: RecordFormat,
+    video: &[Packet],
+    fps: u32,
+    vp: &CodecParams,
+    audio: Option<(&[Packet], &CodecParams)>,
+) -> Result<(), String> {
+    let start = video[0].pts;
+    let end = video.iter().map(|p| p.pts).max().unwrap_or(start) + HNS / fps as i64;
 
-    let (mut vi, mut ai) = (0usize, 0usize);
-    while vi < video.len() || ai < audio_frames.len() {
-        let take_video = match (vi < video.len(), ai < audio_frames.len()) {
-            (true, true) => (video[vi].pts - base) <= audio_time(ai),
-            (true, false) => true,
-            _ => false,
+    // Only audio that belongs to the video, so both end together.
+    let audio = audio.and_then(|(packets, params)| {
+        let from = packets.iter().position(|p| p.pts >= start)?;
+        let to = packets.iter().rposition(|p| p.pts < end)? + 1;
+        (from < to).then(|| (&packets[from..to], params))
+    });
+    let (sound, ap) = audio.map_or((&[][..], None), |(p, params)| (p, Some(params)));
+
+    // Counting from the first packet keeps consecutive packets exactly back to back; rounding each
+    // one against the video start could shift some by a sample.
+    let sound_start = sound.first().map_or(0, |p| p.pts);
+    let sound_offset = units(sound_start - start, AUDIO_RATE);
+
+    let mut mux = Muxer::create(path, format, vp, fps, ap)?;
+    let (mut v, mut a) = (video.iter().peekable(), sound.iter().peekable());
+    loop {
+        let video_next = match (v.peek(), a.peek()) {
+            (Some(x), Some(y)) => x.dts <= y.pts,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
         };
-        if take_video {
-            w.write_sample(1, &vsample(vi)).map_err(err)?;
-            vi += 1;
+        if video_next {
+            let p = v.next().unwrap();
+            if p.pts < start {
+                continue; // a frame shown before the first keyframe can't be decoded
+            }
+            let (pts, dts) = (units(p.pts - start, fps as i64), units(p.dts - start, fps as i64));
+            mux.write(0, &p.data, pts, dts, p.duration.max(1), p.key)?;
         } else {
-            let s = Mp4Sample {
-                start_time: ai as u64 * AAC_FRAME as u64,
-                duration: AAC_FRAME,
-                rendering_offset: 0,
-                is_sync: true,
-                bytes: audio_frames[ai].data.clone(),
-            };
-            w.write_sample(2, &s).map_err(err)?;
-            ai += 1;
+            let p = a.next().unwrap();
+            let t = sound_offset + units(p.pts - sound_start, AUDIO_RATE);
+            mux.write(1, &p.data, t, t, p.duration, true)?;
         }
     }
-    w.write_end().map_err(err)?;
+    mux.finish()?;
+    // FFmpeg only logs it when a segment can't be created; the playlist alone would be worthless.
+    if format == RecordFormat::Hls && !Path::new(&format!("{}_000.ts", path.with_extension("").to_string_lossy())).exists() {
+        return Err("the video segments could not be written to the save folder".into());
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::h264::{convert_annexb, split_annexb};
+    use crate::encopts::{AudioEncoder, EncoderSettings, RateControl, VideoEncoderKind};
+    use crate::ffmpeg::{self, AudioEnc, Sent, VideoEncoder};
     use bytes::Bytes;
     use std::path::PathBuf;
     use std::process::Command;
+    use std::sync::Arc;
 
-    fn have(tool: &str) -> bool {
-        Command::new(tool).arg("-version").output().map(|o| o.status.success()).unwrap_or(false)
-    }
+    const W: usize = 640;
+    const H: usize = 360;
 
-    fn workdir() -> PathBuf {
-        let d = std::env::temp_dir().join("luxreplay-mux-test");
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn tool(name: &str) -> Command {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // The test program has no console, so each tool would open a terminal window of its own.
+        let mut cmd = Command::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("third_party/ffmpeg/tools").join(name));
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
     }
 
     fn run(cmd: &mut Command) -> String {
@@ -168,78 +129,278 @@ mod tests {
         format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
     }
 
-    /// Real x264 + AAC output goes through the exact same conversion + muxer path as the
-    /// Media Foundation encoder output will; ffmpeg then has to decode it cleanly.
+    fn workdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("luxreplay-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Something that moves, as NV12 with a row pitch wider than the picture.
+    fn picture(n: usize, buf: &mut Vec<u8>) -> usize {
+        let pitch = W + 64;
+        buf.clear();
+        buf.resize(pitch * (H + H / 2), 128);
+        for y in 0..H {
+            for x in 0..W {
+                buf[y * pitch + x] = 16 + ((x + y * 2 + n * 5) % 219) as u8;
+            }
+        }
+        pitch
+    }
+
+    /// Timestamps start somewhere arbitrary, like the real clock does.
+    const T0: i64 = 987_654_321;
+
+    fn encode_video(s: &EncoderSettings, frames: usize, fps: u32) -> Result<(Vec<Packet>, Arc<CodecParams>), String> {
+        let mut enc = VideoEncoder::open(s, W as u32, H as u32, fps, None)?;
+        let params = enc.params()?;
+        let (mut out, mut buf) = (Vec::new(), Vec::new());
+        let at = |k: i64| T0 + (k as i128 * HNS as i128).div_euclid(fps as i128) as i64;
+        let mut take = |e: ffmpeg::Encoded| {
+            out.push(Packet { pts: at(e.pts), dts: at(e.dts), duration: 1, data: Bytes::copy_from_slice(e.data), key: e.key });
+        };
+        for n in 0..frames {
+            let pitch = picture(n, &mut buf);
+            while enc.send_nv12(&buf, pitch, H, n as i64)? == Sent::Full {
+                enc.receive(&mut take)?;
+            }
+            enc.receive(&mut take)?;
+        }
+        enc.flush();
+        enc.receive(&mut take)?;
+        Ok((out, params))
+    }
+
+    fn encode_audio(kind: AudioEncoder, secs: usize) -> (Vec<Packet>, Arc<CodecParams>) {
+        let mut enc = AudioEnc::open(kind, AUDIO_RATE as u32, 192).unwrap();
+        let mut out = Vec::new();
+        for c in 0..(secs * 48_000 / 1024) {
+            let pcm: Vec<f32> = (0..1024)
+                .flat_map(|i| {
+                    let v = ((c * 1024 + i) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5;
+                    [v, v]
+                })
+                .collect();
+            enc.encode(&pcm, (c * 1024) as i64, |e| {
+                let pts = T0 + e.pts * HNS / AUDIO_RATE;
+                out.push(Packet { pts, dts: pts, duration: e.duration, data: Bytes::copy_from_slice(e.data), key: true });
+            })
+            .unwrap();
+        }
+        (out, enc.params().unwrap())
+    }
+
+    /// Decodes the whole file; returns (codecs, video frames, duration, mean volume in dB).
+    fn check(path: &Path) -> (String, u32, f64, f64) {
+        let errors = run(tool("ffmpeg").args(["-v", "error", "-i"]).arg(path).args(["-f", "null", "-"]));
+        assert!(errors.trim().is_empty(), "{}: {errors}", path.display());
+        let codecs = run(tool("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0"]).arg(path));
+        let n = run(tool("ffprobe")
+            .args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
+            .arg(path));
+        let d = run(tool("ffprobe").args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"]).arg(path));
+        let vol = if codecs.split_whitespace().count() > 1 {
+            run(tool("ffmpeg").args(["-hide_banner", "-nostats", "-i"]).arg(path).args(["-vn", "-af", "volumedetect", "-f", "null", "-"]))
+        } else {
+            String::new()
+        };
+        let vol = vol.split("mean_volume:").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|v| v.parse().ok()).unwrap_or(-99.0);
+        let first = |s: &str| s.lines().map(|l| l.trim().trim_end_matches(',')).find(|l| !l.is_empty()).unwrap_or("").to_string();
+        (codecs.split_whitespace().collect::<Vec<_>>().join(" "), first(&n).parse().unwrap_or(0), first(&d).parse().unwrap_or(0.0), vol)
+    }
+
+    /// How much later than the first picture the sound starts, in ms.
+    fn sound_offset_ms(path: &Path) -> f64 {
+        let first = |stream: &str| -> f64 {
+            let out = run(tool("ffprobe").args(["-v", "error", "-select_streams", stream, "-show_entries", "packet=pts_time", "-of", "csv=p=0"]).arg(path));
+            out.lines().filter_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok()).fold(f64::MAX, f64::min)
+        };
+        (first("a:0") - first("v:0")) * 1000.0
+    }
+
+    fn x264() -> EncoderSettings {
+        // B-frames matter here: they make decode and display order differ
+        EncoderSettings { keyint_sec: 1, b_frames: 2, preset: "ultrafast".into(), ..EncoderSettings::defaults(VideoEncoderKind::X264) }
+    }
+
+    /// Write clips starting at the 2nd keyframe (like a real save) for a list of audio encoders.
+    fn try_format(format: RecordFormat) {
+        let dir = workdir(format!("{format:?}").as_str()).join("Clips 100% ü");
+        let (video, vp) = encode_video(&x264(), 180, 60).unwrap();
+        let from = video.iter().enumerate().filter(|(_, p)| p.key).nth(1).unwrap().0;
+        for kind in AudioEncoder::ALL.into_iter().filter(|a| format.supports_audio(*a)) {
+            let (audio, ap) = encode_audio(kind, 4);
+            let path = dir.join(format!("{kind:?}.{}", format.extension()));
+            write_clip(&path, format, &video[from..], 60, &vp, Some((&audio, &ap))).unwrap();
+            let (codecs, frames, secs, volume) = check(&path);
+            let what = format!("{format:?} + {kind:?}: {codecs}, {frames} frames, {secs} s, {volume} dB");
+            assert!(codecs.contains("h264") && codecs.split(' ').any(|c| c.starts_with(&kind.ffmpeg_name().replace("lib", "")[..3])), "{what}");
+            assert_eq!(frames, 120, "{what}");
+            let start = video[from].pts;
+            let expected = (audio.iter().find(|p| p.pts >= start).unwrap().pts - start) as f64 / 10_000.0;
+            let offset = sound_offset_ms(&path);
+            assert!((offset - expected).abs() < 2.0, "{what}: sound starts {offset:.1} ms after the picture, should be {expected:.1}");
+            assert!((1.9..2.2).contains(&secs), "{what}");
+            assert!((-10.5..-7.5).contains(&volume), "{what}"); // a -6 dBFS sine has a mean of -9 dB
+        }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     #[test]
-    fn muxes_real_h264_and_aac_into_a_decodable_mp4() {
-        if !have("ffmpeg") {
-            eprintln!("ffmpeg not found, skipping");
+    fn flv_clips_play() {
+        try_format(RecordFormat::Flv);
+    }
+    #[test]
+    fn mkv_clips_play() {
+        try_format(RecordFormat::Mkv);
+    }
+    #[test]
+    fn mp4_clips_play() {
+        try_format(RecordFormat::Mp4);
+    }
+    #[test]
+    fn mov_clips_play() {
+        try_format(RecordFormat::Mov);
+    }
+    #[test]
+    fn hybrid_mp4_clips_play() {
+        try_format(RecordFormat::HybridMp4);
+    }
+    #[test]
+    fn hybrid_mov_clips_play() {
+        try_format(RecordFormat::HybridMov);
+    }
+    #[test]
+    fn fragmented_mp4_clips_play() {
+        try_format(RecordFormat::FragmentedMp4);
+    }
+    #[test]
+    fn fragmented_mov_clips_play() {
+        try_format(RecordFormat::FragmentedMov);
+    }
+    #[test]
+    fn mpeg_ts_clips_play() {
+        try_format(RecordFormat::MpegTs);
+    }
+    #[test]
+    fn hls_clips_play() {
+        try_format(RecordFormat::Hls);
+    }
+
+    #[test]
+    fn hybrid_files_end_up_as_ordinary_mp4() {
+        let dir = workdir("hybrid");
+        let (video, vp) = encode_video(&x264(), 90, 60).unwrap();
+        for (format, fragmented) in [(RecordFormat::HybridMp4, false), (RecordFormat::FragmentedMp4, true)] {
+            let path = dir.join(format!("{format:?}.mp4"));
+            write_clip(&path, format, &video, 60, &vp, None).unwrap();
+            // walk the top-level boxes
+            let data = std::fs::read(&path).unwrap();
+            let (mut pos, mut boxes) = (0usize, Vec::new());
+            while pos + 8 <= data.len() {
+                let size = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+                boxes.push(String::from_utf8_lossy(&data[pos + 4..pos + 8]).into_owned());
+                pos += match size {
+                    0 => break,
+                    1 => u64::from_be_bytes(data[pos + 8..pos + 16].try_into().unwrap()) as usize,
+                    n => n,
+                };
+            }
+            assert_eq!(boxes.iter().any(|b| b == "moof"), fragmented, "{format:?}: {boxes:?}");
+            assert!(boxes.iter().any(|b| b == "moov"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every rate control (and a few special modes) of an encoder makes a clip that decodes.
+    fn try_encoder(kind: VideoEncoderKind, extra: &[EncoderSettings]) {
+        if kind.is_hardware() && !ffmpeg::encoder_works(kind) {
+            eprintln!("{} is not available on this PC, skipping", kind.label());
             return;
         }
-        let dir = workdir();
-        let h264 = dir.join("in.h264");
-        let aac = dir.join("in.aac");
-        let out = dir.join("out.mp4");
-        run(Command::new("ffmpeg").args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=60", "-t", "4",
-            "-c:v", "libx264", "-preset", "veryfast", "-bf", "0", "-g", "120", "-x264-params", "aud=1:repeat-headers=1", "-pix_fmt", "yuv420p", "-f", "h264"])
-            .arg(&h264));
-        run(Command::new("ffmpeg").args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "4",
-            "-ac", "2", "-c:a", "aac", "-b:a", "128k", "-f", "adts"]).arg(&aac));
-
-        // video access units: a new one starts at each AUD (type 9)
-        let raw = std::fs::read(&h264).unwrap();
-        let nals = split_annexb(&raw);
-        let mut aus: Vec<Vec<u8>> = Vec::new();
-        for n in nals {
-            if n[0] & 0x1f == 9 {
-                aus.push(Vec::new());
+        let dir = workdir(&format!("{kind:?}"));
+        let base = EncoderSettings { keyint_sec: 1, bitrate_kbps: 4000, max_bitrate_kbps: 6000, ..EncoderSettings::defaults(kind) };
+        let mut all: Vec<_> = kind.rate_controls().iter().map(|&rate_control| EncoderSettings { rate_control, ..base.clone() }).collect();
+        all.extend(extra.iter().cloned());
+        for (i, s) in all.iter().enumerate() {
+            let (video, vp) = encode_video(s, 150, 60).unwrap_or_else(|e| panic!("{s:?}: {e}"));
+            let keys = video.iter().filter(|p| p.key).count();
+            assert!((2..=4).contains(&keys), "{keys} keyframes in 2.5 s: {s:?}");
+            assert!(video.windows(2).all(|p| p[0].dts < p[1].dts), "decode order: {s:?}");
+            let from = video.iter().enumerate().filter(|(_, p)| p.key).nth(1).unwrap().0;
+            for format in [RecordFormat::HybridMp4, RecordFormat::Flv, RecordFormat::MpegTs] {
+                if format.supports_video(kind.codec()) {
+                    let path = dir.join(format!("{i}.{}", format.extension()));
+                    write_clip(&path, format, &video[from..], 60, &vp, None).unwrap();
+                    let (codec, frames, ..) = check(&path);
+                    assert!((85..=95).contains(&frames), "{codec}, {frames} frames in {format:?}: {s:?}");
+                }
             }
-            let cur = aus.last_mut().unwrap();
-            cur.extend_from_slice(&[0, 0, 0, 1]);
-            cur.extend_from_slice(n);
         }
-        assert_eq!(aus.len(), 240);
-        let mut params = ParamSets::default();
-        let mut video = Vec::new();
-        for (i, au) in aus.iter().enumerate() {
-            let c = convert_annexb(au);
-            if let (Some(s), Some(p)) = (c.sps, c.pps) {
-                params = ParamSets { sps: s, pps: p };
-            }
-            video.push(Packet { pts: (i as i64) * HNS / 60, data: Bytes::from(c.avcc), key: c.key });
-        }
-        assert!(video[0].key && video[120].key && !video[1].key);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        // audio: split ADTS
-        let raw = std::fs::read(&aac).unwrap();
-        let (mut pos, mut n) = (0usize, 0i64);
-        let mut audio = Vec::new();
-        while pos + 7 <= raw.len() {
-            assert!(raw[pos] == 0xFF && raw[pos + 1] & 0xF0 == 0xF0);
-            let len = (((raw[pos + 3] & 3) as usize) << 11) | ((raw[pos + 4] as usize) << 3) | ((raw[pos + 5] as usize) >> 5);
-            let hdr = if raw[pos + 1] & 1 == 0 { 9 } else { 7 };
-            audio.push(Packet { pts: n * 1024 * HNS / 48000, data: Bytes::copy_from_slice(&raw[pos + hdr..pos + len]), key: true });
-            pos += len;
-            n += 1;
-        }
-        assert!(audio.len() > 180);
-
-        // Simulate a save taken from the middle of the buffer (starts on the 2nd keyframe).
-        let vslice = &video[120..];
-        let vp = VideoParams { width: 1280, height: 720, fps: 60, params };
-        write_mp4(&out, vslice, &vp, Some((&audio, &AudioParams { bitrate: 128_000 }))).unwrap();
-
-        let info = run(Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_name,width,height,nb_frames,duration:format=duration", "-of", "default=nw=1"]).arg(&out));
-        eprintln!("{info}");
-        assert!(info.contains("codec_name=h264") && info.contains("codec_name=aac"), "{info}");
-        assert!(info.contains("width=1280") && info.contains("height=720"));
-        let dur: f64 = info.lines().find_map(|l| l.strip_prefix("duration=")).and_then(|v| v.parse().ok()).unwrap();
-        assert!((1.9..2.2).contains(&dur), "duration {dur}");
-        // full decode, any error output fails the test
-        let dec = run(Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&out).args(["-f", "null", "-"]));
-        assert!(dec.trim().is_empty(), "decode errors: {dec}");
-        // frame count: 120 video frames in the 2 s slice
-        let nb = run(Command::new("ffprobe").args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1:nk=1"]).arg(&out));
-        assert_eq!(nb.trim(), "120");
+    #[test]
+    fn x264_modes_work() {
+        try_encoder(VideoEncoderKind::X264, &[]);
+    }
+    #[test]
+    fn svt_av1_modes_work() {
+        try_encoder(VideoEncoderKind::SvtAv1, &[]);
+    }
+    #[test]
+    fn aom_av1_modes_work() {
+        try_encoder(VideoEncoderKind::AomAv1, &[]);
+    }
+    #[test]
+    fn nvenc_h264_modes_work() {
+        let d = EncoderSettings { keyint_sec: 1, ..EncoderSettings::defaults(VideoEncoderKind::NvencH264) };
+        try_encoder(VideoEncoderKind::NvencH264, &[
+            EncoderSettings { lookahead: true, rate_control: RateControl::Vbr, ..d.clone() },
+            EncoderSettings { profile: "baseline".into(), ..d.clone() },
+            EncoderSettings { tuning: "ull".into(), rate_control: RateControl::Cbr, ..d.clone() },
+            EncoderSettings { b_frames: 4, multipass: "fullres".into(), ..d.clone() },
+            d.safe_variant(),
+        ]);
+    }
+    #[test]
+    fn nvenc_hevc_modes_work() {
+        let d = EncoderSettings { keyint_sec: 1, ..EncoderSettings::defaults(VideoEncoderKind::NvencHevc) };
+        try_encoder(VideoEncoderKind::NvencHevc, &[
+            EncoderSettings { tuning: "uhq".into(), ..d.clone() },
+            EncoderSettings { tuning: "uhq".into(), lookahead: true, rate_control: RateControl::Cqvbr, ..d.clone() },
+            EncoderSettings { profile: "main10".into(), ..d.clone() },
+            EncoderSettings { b_frames: 0, ..d.clone() },
+        ]);
+    }
+    // One test each, so a crash inside a driver points at the encoder. They pass without doing anything
+    // on a PC without the hardware - but then prove that asking for it is harmless.
+    #[test]
+    fn nvenc_av1_if_present() {
+        try_encoder(VideoEncoderKind::NvencAv1, &[]);
+    }
+    #[test]
+    fn amf_h264_if_present() {
+        try_encoder(VideoEncoderKind::AmfH264, &[]);
+    }
+    #[test]
+    fn amf_hevc_if_present() {
+        try_encoder(VideoEncoderKind::AmfHevc, &[]);
+    }
+    #[test]
+    fn amf_av1_if_present() {
+        try_encoder(VideoEncoderKind::AmfAv1, &[]);
+    }
+    #[test]
+    fn qsv_h264_if_present() {
+        try_encoder(VideoEncoderKind::QsvH264, &[]);
+    }
+    #[test]
+    fn qsv_hevc_if_present() {
+        try_encoder(VideoEncoderKind::QsvHevc, &[]);
+    }
+    #[test]
+    fn qsv_av1_if_present() {
+        try_encoder(VideoEncoderKind::QsvAv1, &[]);
     }
 }

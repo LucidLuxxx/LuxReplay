@@ -1,9 +1,9 @@
 //! Clock-driven mixing of the desktop-audio lane and the microphone lane into one 48 kHz
-//! stereo stream. Platform independent (and unit tested), the WASAPI glue lives in audio.rs.
+//! stereo float stream. Platform independent (and unit tested), the WASAPI glue lives in audio.rs.
 //!
-//! Each lane is a sparse timeline of 16-bit stereo samples. Packets are placed at their
+//! Each lane is a sparse timeline of stereo samples. Packets are placed at their
 //! capture timestamp, anything missing is silence, and the mixer emits fixed 1024-frame
-//! chunks (one AAC frame each) once the wall clock says every source has had time to deliver.
+//! chunks once the wall clock says every source has had time to deliver.
 
 use std::collections::VecDeque;
 
@@ -20,13 +20,13 @@ pub enum Src {
 
 #[derive(Default)]
 pub struct Lane {
-    buf: VecDeque<i16>, // interleaved L,R; buf[0] is frame `origin`
+    buf: VecDeque<f32>, // interleaved L,R; buf[0] is frame `origin`
     origin: i64,
     expected: Option<i64>,
 }
 
 impl Lane {
-    fn place(&mut self, ts_frame: i64, frames: usize, data: Option<&[i16]>) {
+    fn place(&mut self, ts_frame: i64, frames: usize, data: Option<&[f32]>) {
         let pos = match self.expected {
             Some(e) if (ts_frame - e).abs() <= TOLERANCE => e,
             _ => ts_frame,
@@ -41,17 +41,17 @@ impl Lane {
         let rel = (pos + skip as i64 - self.origin) as usize;
         let need = (rel + frames - skip) * 2;
         if self.buf.len() < need {
-            self.buf.resize(need, 0);
+            self.buf.resize(need, 0.0);
         }
         for i in 0..(frames - skip) * 2 {
             self.buf[rel * 2 + i] = d[skip * 2 + i];
         }
     }
 
-    fn pop(&mut self, frames: usize) -> Vec<i16> {
+    fn pop(&mut self, frames: usize) -> Vec<f32> {
         let mut out = Vec::with_capacity(frames * 2);
         for _ in 0..frames * 2 {
-            out.push(self.buf.pop_front().unwrap_or(0));
+            out.push(self.buf.pop_front().unwrap_or(0.0));
         }
         self.origin += frames as i64;
         out
@@ -85,14 +85,17 @@ const KNEE: f32 = 0.6;
 /// Scale one microphone sample. At 1.0 the sample passes through bit-exact; when boosted
 /// (> 1.0) loud peaks are rounded off smoothly toward full scale instead of hard-clipping,
 /// which sounds far better when you shout into a boosted mic.
-fn boost(sample: i16, gain: f32) -> i32 {
+fn boost(v: f32, gain: f32) -> f32 {
     if gain == 1.0 {
-        return sample as i32;
+        return v;
     }
-    let v = sample as f32 / 32768.0 * gain;
+    let v = v * gain;
     let a = v.abs();
-    let out = if gain > 1.0 && a > KNEE { v.signum() * (KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh()) } else { v };
-    ((out * 32768.0).round() as i32).clamp(i16::MIN as i32, i16::MAX as i32)
+    if gain > 1.0 && a > KNEE {
+        v.signum() * (KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh())
+    } else {
+        v
+    }
 }
 
 impl Mixer {
@@ -111,15 +114,15 @@ impl Mixer {
 
     /// `ts_frame` is the packet's capture time in frames since the session base.
     /// `data` = None means the device flagged the packet as silent.
-    pub fn push(&mut self, src: Src, ts_frame: i64, frames: usize, data: Option<&[i16]>) {
+    pub fn push(&mut self, src: Src, ts_frame: i64, frames: usize, data: Option<&[f32]>) {
         match src {
             Src::Desktop => self.desktop.place(ts_frame, frames, data),
             Src::Mic => self.mic.place(ts_frame, frames, data),
         }
     }
 
-    /// The next 1024 frames (as little-endian 16-bit PCM bytes) if the clock has reached them.
-    pub fn next_chunk(&mut self, target: i64) -> Option<(i64, Vec<u8>)> {
+    /// The next 1024 frames (interleaved, within -1.0..=1.0) if the clock has reached them.
+    pub fn next_chunk(&mut self, target: i64) -> Option<(i64, Vec<f32>)> {
         if self.out_pos + CHUNK > target {
             return None;
         }
@@ -127,12 +130,8 @@ impl Mixer {
         let b = self.mic.pop(CHUNK as usize);
         let start = self.out_pos;
         self.out_pos += CHUNK;
-        let mut bytes = Vec::with_capacity(a.len() * 2);
-        for (x, y) in a.iter().zip(b.iter()) {
-            let s = (*x as i32 + boost(*y, self.mic_gain)).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        Some((start, bytes))
+        let mixed = a.iter().zip(&b).map(|(x, y)| (x + boost(*y, self.mic_gain)).clamp(-1.0, 1.0)).collect();
+        Some((start, mixed))
     }
 
     /// Jump the output position forward (after a long stall such as system sleep).
@@ -149,12 +148,21 @@ impl Mixer {
 mod tests {
     use super::*;
 
-    fn samples(bytes: &[u8]) -> Vec<i16> {
-        bytes.chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+    /// The tests think in 16-bit sample values.
+    fn f(v: i16) -> f32 {
+        v as f32 / 32768.0
+    }
+
+    fn samples(mixed: &[f32]) -> Vec<i16> {
+        mixed.iter().map(|v| (v * 32768.0).round() as i16).collect()
+    }
+
+    fn boost16(v: i16, gain: f32) -> i32 {
+        (boost(f(v), gain) * 32768.0).round() as i32
     }
 
     fn feed(m: &mut Mixer, src: Src, from: i64, frames: usize, value: i16) {
-        let data = vec![value; frames * 2];
+        let data = vec![f(value); frames * 2];
         m.push(src, from, frames, Some(&data));
     }
 
@@ -165,7 +173,7 @@ mod tests {
         feed(&mut m, Src::Mic, 0, 1024, 500);
         let (start, bytes) = m.next_chunk(5000).unwrap();
         assert_eq!(start, 0);
-        assert_eq!(bytes.len(), 1024 * 4);
+        assert_eq!(bytes.len(), 1024 * 2);
         assert!(samples(&bytes).iter().all(|&s| s == 1500));
     }
 
@@ -263,30 +271,30 @@ mod tests {
     fn mic_gain_scales_only_the_microphone() {
         let mut m = Mixer::new();
         m.set_mic_gain(2.0);
-        m.push(Src::Desktop, 0, 1024, Some(&vec![1000i16; 2048]));
-        m.push(Src::Mic, 0, 1024, Some(&vec![500i16; 2048]));
+        m.push(Src::Desktop, 0, 1024, Some(&vec![f(1000); 2048]));
+        m.push(Src::Mic, 0, 1024, Some(&vec![f(500); 2048]));
         let (_, c) = m.next_chunk(1 << 20).unwrap();
         assert!(samples(&c).iter().all(|&s| s == 2000)); // 1000 desktop + 500 x 2 mic
 
         // 100 % must be bit-exact, 50 % halves
-        assert_eq!(boost(1234, 1.0), 1234);
-        assert_eq!(boost(-1234, 1.0), -1234);
-        assert_eq!(boost(1000, 0.5), 500);
-        assert_eq!(boost(1000, 0.0), 0);
+        assert_eq!(boost16(1234, 1.0), 1234);
+        assert_eq!(boost16(-1234, 1.0), -1234);
+        assert_eq!(boost16(1000, 0.5), 500);
+        assert_eq!(boost16(1000, 0.0), 0);
     }
 
     #[test]
     fn boosted_peaks_round_off_instead_of_clipping() {
         // below the knee a boost is plain multiplication
-        assert_eq!(boost(10_000, 2.0), 20_000);
+        assert_eq!(boost16(10_000, 2.0), 20_000);
         // far above it the output approaches, but never exceeds, full scale
-        let loud = boost(30_000, 4.0);
-        assert!(loud > 30_000 && loud <= 32_767, "{loud}");
-        assert!((boost(-30_000, 4.0) + loud).abs() <= 1); // symmetric (i16 has one more negative value)
+        let loud = boost16(30_000, 4.0);
+        assert!(loud > 30_000 && loud <= 32_768, "{loud}");
+        assert!((boost16(-30_000, 4.0) + loud).abs() <= 1); // symmetric (i16 has one more negative value)
         // monotonic: louder in -> never quieter out
         let mut prev = 0;
         for s in (0..=32_767).step_by(256) {
-            let o = boost(s as i16, 3.0);
+            let o = boost16(s as i16, 3.0);
             assert!(o >= prev);
             prev = o;
         }

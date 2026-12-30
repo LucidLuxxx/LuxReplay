@@ -12,3 +12,6 @@ dist/
 *.log
 *.exe
 *.zip
+
+# FFmpeg libraries (downloaded by tools/get-ffmpeg.ps1)
+third_party/

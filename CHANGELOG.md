@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.2.0-beta.1
+
+- **New Settings window:** resizable, sorted into pages, and it follows the Windows light/dark theme. It also closes when you choose Exit in the tray menu.
+- **Ten recording formats:** Hybrid MP4 (default), Hybrid MOV, MKV, MP4, MOV, fragmented MP4 and MOV, FLV, MPEG-TS and HLS.
+- **More video encoders:** NVIDIA NVENC, AMD AMF and Intel Quick Sync, plus x264, SVT-AV1 and AOM AV1 on the processor.
+- **Full encoder settings** like in OBS, replacing the Low to Ultra quality presets: rate control, keyframe interval, preset, tuning, multipass, profile, look-ahead, adaptive quantization, B-frames and custom options.
+- **Choosing an encoder fills in its recommended settings**, for example the High profile for H.264 and Main for HEVC.
+- **Defaults chosen for quality and compatibility:** NVIDIA cards aim for a constant quality with a 60 Mbps ceiling, so busy scenes no longer fill the memory, and sound is AAC, which plays everywhere.
+- The **Defaults** button keeps your hotkeys, save folder, file name prefix and monitor.
+- **Seven audio encoders** and audio bitrates from 64 to 320 Kbps.
+- **Settings only shows what works on your PC:** encoders are tried out first, and frame rates and resolutions follow your monitor. If an encoder stops working, LuxReplay switches to one that does and tells you.
+- New memory limit and file name prefix settings.
+- Clips now end at the moment you press the hotkey.
+- The download is larger because it includes the FFmpeg libraries.
+
 ## 1.1.2
 
 - Settings: a **Browse...** button next to the save folder opens the normal Windows folder picker.

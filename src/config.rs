@@ -1,5 +1,6 @@
 //! Settings: stored as TOML in %APPDATA%\LuxReplay\config.toml
 
+use crate::encopts::{AudioEncoder, EncoderSettings, RateControl, RecordFormat, VideoEncoderKind, AUDIO_BITRATES};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -38,7 +39,7 @@ impl Resolution {
         }
     }
 
-    fn target_height(self) -> Option<u32> {
+    pub fn target_height(self) -> Option<u32> {
         match self {
             Resolution::Native => None,
             Resolution::P2160 => Some(2160),
@@ -47,39 +48,6 @@ impl Resolution {
             Resolution::P900 => Some(900),
             Resolution::P720 => Some(720),
             Resolution::P480 => Some(480),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "lowercase")]
-pub enum Quality {
-    Low,
-    Medium,
-    High,
-    Ultra,
-}
-
-impl Quality {
-    pub const ALL: [Quality; 4] = [Quality::Low, Quality::Medium, Quality::High, Quality::Ultra];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Quality::Low => "Low (smallest files)",
-            Quality::Medium => "Medium",
-            Quality::High => "High",
-            Quality::Ultra => "Ultra (largest files)",
-        }
-    }
-
-    /// Bits per pixel per frame fed to the encoder. 1080p60 works out to roughly
-    /// 8 / 15 / 25 / 40 Mbps.
-    fn bits_per_pixel(self) -> f64 {
-        match self {
-            Quality::Low => 0.065,
-            Quality::Medium => 0.12,
-            Quality::High => 0.20,
-            Quality::Ultra => 0.32,
         }
     }
 }
@@ -167,7 +135,32 @@ impl GpuPriority {
 pub struct Config {
     pub resolution: Resolution,
     pub fps: u32,
-    pub quality: Quality,
+    pub record_format: RecordFormat,
+    pub video_encoder: VideoEncoderKind,
+    pub audio_encoder: AudioEncoder,
+    /// Only used by the lossy audio encoders (AAC, Opus).
+    pub audio_bitrate_kbps: u32,
+    // Encoder settings; which of them matter depends on the encoder and rate control (encopts.rs).
+    pub rate_control: RateControl,
+    pub bitrate_kbps: u32,
+    pub max_bitrate_kbps: u32,
+    pub cqp: u32,
+    pub target_quality: u32,
+    /// Seconds between keyframes, 0 = automatic.
+    pub keyint_sec: u32,
+    pub preset: String,
+    pub tuning: String,
+    pub multipass: String,
+    pub profile: String,
+    pub lookahead: bool,
+    pub adaptive_quantization: bool,
+    pub b_frames: u32,
+    /// Extra `name=value` options for the encoder, separated by spaces.
+    pub custom_encoder_options: String,
+    /// RAM the replay buffer may use. The oldest footage is dropped when it is full.
+    pub max_memory_mb: u32,
+    /// Start of every file name, before the date and time.
+    pub file_prefix: String,
     /// How much gameplay a save keeps, in seconds (5..=300).
     pub replay_seconds: u32,
     /// e.g. "Ctrl+Shift+F10"
@@ -204,15 +197,36 @@ pub struct Config {
 pub const MIN_SECONDS: u32 = 5;
 pub const MAX_SECONDS: u32 = 300;
 pub const FPS_CHOICES: [u32; 3] = [30, 60, 120];
-pub const AUDIO_BITRATE: u32 = 128_000;
+pub const MIN_MEMORY_MB: u32 = 256;
+pub const MAX_MEMORY_MB: u32 = 16_384;
 pub const MAX_MIC_BOOST: u32 = 400;
 
 impl Default for Config {
     fn default() -> Self {
+        let e = EncoderSettings::defaults(VideoEncoderKind::NvencH264);
         Config {
             resolution: Resolution::Native,
             fps: 60,
-            quality: Quality::High,
+            record_format: RecordFormat::HybridMp4,
+            video_encoder: e.encoder,
+            audio_encoder: AudioEncoder::Aac, // plays everywhere; PCM in MP4 is silent in many players
+            audio_bitrate_kbps: 192,
+            rate_control: e.rate_control,
+            bitrate_kbps: e.bitrate_kbps,
+            max_bitrate_kbps: e.max_bitrate_kbps,
+            cqp: e.cqp,
+            target_quality: e.target_quality,
+            keyint_sec: e.keyint_sec,
+            preset: e.preset,
+            tuning: e.tuning,
+            multipass: e.multipass,
+            profile: e.profile,
+            lookahead: e.lookahead,
+            adaptive_quantization: e.adaptive_quantization,
+            b_frames: e.b_frames,
+            custom_encoder_options: e.custom,
+            max_memory_mb: 2048,
+            file_prefix: "LuxReplay".to_string(),
             replay_seconds: 60,
             hotkey: "Ctrl+Shift+F10".to_string(),
             pause_hotkey: String::new(),
@@ -257,6 +271,9 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
+/// Settings older versions had. `quality` was replaced by the encoder settings in 1.2.
+const RETIRED_KEYS: [&str; 1] = ["quality"];
+
 /// "Pause recording" survives a restart: while paused, an empty marker file `paused` sits next to
 /// config.toml. (A separate file, so saving settings can never overwrite it.)
 const PAUSED_FLAG: &str = "paused";
@@ -287,6 +304,14 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
+/// False on the first start and right after an update from a version that had quality presets.
+pub fn has_encoder_settings() -> bool {
+    std::fs::read_to_string(config_path())
+        .ok()
+        .and_then(|t| t.parse::<toml::Table>().ok())
+        .is_some_and(|t| t.contains_key("video_encoder"))
+}
+
 impl Config {
     pub fn load() -> Config {
         Config::load_with_report().0
@@ -314,6 +339,9 @@ impl Config {
             .unwrap_or_default();
         let mut problems = Vec::new();
         for (key, value) in user {
+            if RETIRED_KEYS.contains(&key.as_str()) {
+                continue; // written by an older version, not a mistake
+            }
             if !merged.contains_key(&key) {
                 problems.push(format!("`{key}` is not a LuxReplay setting"));
                 continue;
@@ -345,6 +373,15 @@ impl Config {
         if self.save_dir.trim().is_empty() {
             self.save_dir = default_save_dir();
         }
+        self.file_prefix = clean_prefix(&self.file_prefix);
+        self.max_memory_mb = self.max_memory_mb.clamp(MIN_MEMORY_MB, MAX_MEMORY_MB);
+        if !AUDIO_BITRATES.contains(&self.audio_bitrate_kbps) {
+            self.audio_bitrate_kbps = 192;
+        }
+        let mut e = self.encoder_settings();
+        e.sanitize();
+        self.set_encoder_settings(e);
+        self.fit_codecs_to_format();
         self.pause_hotkey = self.pause_hotkey.trim().to_string();
         if self.pause_hotkey.eq_ignore_ascii_case(self.hotkey.trim()) {
             self.pause_hotkey.clear(); // one key combination can't do two things
@@ -367,24 +404,90 @@ impl Config {
         (even(w), even(h))
     }
 
-    pub fn video_bitrate(&self, w: u32, h: u32) -> u32 {
-        let bps = w as f64 * h as f64 * self.fps as f64 * self.quality.bits_per_pixel();
-        (bps as u32).clamp(2_000_000, 100_000_000)
+    pub fn encoder_settings(&self) -> EncoderSettings {
+        EncoderSettings {
+            encoder: self.video_encoder,
+            rate_control: self.rate_control,
+            bitrate_kbps: self.bitrate_kbps,
+            max_bitrate_kbps: self.max_bitrate_kbps,
+            cqp: self.cqp,
+            target_quality: self.target_quality,
+            keyint_sec: self.keyint_sec,
+            preset: self.preset.clone(),
+            tuning: self.tuning.clone(),
+            multipass: self.multipass.clone(),
+            profile: self.profile.clone(),
+            lookahead: self.lookahead,
+            adaptive_quantization: self.adaptive_quantization,
+            b_frames: self.b_frames,
+            custom: self.custom_encoder_options.clone(),
+            spatial_aq_only: false,
+        }
     }
 
-    /// Rough RAM needed to hold the replay buffer, in MB.
-    pub fn est_ram_mb(&self, w: u32, h: u32) -> u32 {
-        let video = self.video_bitrate(w, h) as f64;
-        let audio = if self.capture_audio { AUDIO_BITRATE as f64 } else { 0.0 };
-        ((video + audio) * (self.replay_seconds as f64 + 2.0) / 8.0 / 1_048_576.0).ceil() as u32
+    pub fn set_encoder_settings(&mut self, e: EncoderSettings) {
+        self.video_encoder = e.encoder;
+        self.rate_control = e.rate_control;
+        self.bitrate_kbps = e.bitrate_kbps;
+        self.max_bitrate_kbps = e.max_bitrate_kbps;
+        self.cqp = e.cqp;
+        self.target_quality = e.target_quality;
+        self.keyint_sec = e.keyint_sec;
+        self.preset = e.preset;
+        self.tuning = e.tuning;
+        self.multipass = e.multipass;
+        self.profile = e.profile;
+        self.lookahead = e.lookahead;
+        self.adaptive_quantization = e.adaptive_quantization;
+        self.b_frames = e.b_frames;
+        self.custom_encoder_options = e.custom;
+    }
+
+    /// The file format decides: replace encoders whose output it can't hold.
+    pub fn fit_codecs_to_format(&mut self) {
+        if !self.record_format.supports_video(self.video_encoder.codec()) {
+            let mut e = self.encoder_settings();
+            e.switch_encoder(self.video_encoder.h264_sibling());
+            self.set_encoder_settings(e);
+        }
+        if !self.record_format.supports_audio(self.audio_encoder) {
+            self.audio_encoder = AudioEncoder::Aac;
+        }
+    }
+
+    pub fn audio_bps(&self) -> u64 {
+        if self.capture_audio {
+            self.audio_encoder.bits_per_second(self.audio_bitrate_kbps)
+        } else {
+            0
+        }
+    }
+
+    /// RAM left for video once the audio has its share.
+    pub fn video_memory_bytes(&self) -> usize {
+        let audio = self.audio_bps() * (self.replay_seconds + self.max_gop_secs()) as u64 / 8;
+        (self.max_memory_mb as u64 * 1_048_576).saturating_sub(audio).max(64 * 1_048_576) as usize
+    }
+
+    /// Longest possible distance between two keyframes, in whole seconds, rounded up.
+    pub fn max_gop_secs(&self) -> u32 {
+        self.encoder_settings().gop_frames(self.fps).div_ceil(self.fps) + 2
+    }
+
+    /// Expected clip size in MB; None when the picture decides (quality-based rate control).
+    pub fn est_clip_mb(&self) -> Option<u64> {
+        let video = self.encoder_settings().target_bps()?;
+        Some((video + self.audio_bps()) * self.replay_seconds as u64 / 8 / 1_000_000)
     }
 
     /// Does switching from `old` to `self` require rebuilding the capture pipeline?
-    /// (Hotkey, save folder, length and sound can change live.)
+    /// (Hotkeys, save folder, file format, length and memory limit can change live.)
     pub fn needs_restart(&self, old: &Config) -> bool {
         self.resolution != old.resolution
             || self.fps != old.fps
-            || self.quality != old.quality
+            || self.encoder_settings() != old.encoder_settings()
+            || self.audio_encoder != old.audio_encoder
+            || (self.audio_encoder.has_bitrate() && self.audio_bitrate_kbps != old.audio_bitrate_kbps)
             || self.monitor != old.monitor
             || self.capture_audio != old.capture_audio
             || self.capture_mic != old.capture_mic
@@ -392,6 +495,17 @@ impl Config {
             || self.hdr_to_sdr != old.hdr_to_sdr
             || self.hdr_paper_white_nits != old.hdr_paper_white_nits
             || self.gpu_priority != old.gpu_priority
+    }
+}
+
+/// Windows doesn't allow these in file names.
+fn clean_prefix(p: &str) -> String {
+    let s: String = p.chars().filter(|c| !c.is_control() && !"<>:\"/\\|?*%".contains(*c)).take(60).collect();
+    let s = s.trim();
+    if s.is_empty() {
+        "LuxReplay".to_string()
+    } else {
+        s.to_string()
     }
 }
 
@@ -484,16 +598,51 @@ mod tests {
     }
 
     #[test]
-    fn bitrate_presets_are_sane() {
+    fn default_recording_settings() {
         let mut c = Config::default();
-        c.fps = 60;
-        c.quality = Quality::Low;
-        let low = c.video_bitrate(1920, 1080);
-        c.quality = Quality::Ultra;
-        let ultra = c.video_bitrate(1920, 1080);
-        assert!((7_000_000..9_500_000).contains(&low), "{low}");
-        assert!((38_000_000..42_000_000).contains(&ultra), "{ultra}");
-        assert_eq!(c.video_bitrate(7680, 4320), 100_000_000); // capped
+        assert_eq!(c.record_format, RecordFormat::HybridMp4);
+        assert_eq!(c.video_encoder, VideoEncoderKind::NvencH264);
+        assert_eq!(c.audio_encoder, AudioEncoder::Aac);
+        assert_eq!((c.rate_control, c.target_quality, c.keyint_sec), (RateControl::Cqvbr, 20, 2));
+        assert_eq!(c.audio_bitrate_kbps, 192);
+        let before = c.clone();
+        c.sanitize();
+        assert_eq!(c, before);
+    }
+
+    #[test]
+    fn a_1_1_2_config_loads_without_complaints() {
+        let (c, problems) = Config::parse_lenient("quality = \"high\"\nreplay_seconds = 120\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(c.replay_seconds, 120);
+        assert_eq!(c.rate_control, RateControl::Cqvbr);
+    }
+
+    #[test]
+    fn the_format_replaces_encoders_it_cannot_hold() {
+        let mut c = Config { record_format: RecordFormat::HybridMov, ..Config::default() };
+        c.set_encoder_settings(EncoderSettings::defaults(VideoEncoderKind::NvencAv1));
+        c.audio_encoder = AudioEncoder::Opus;
+        c.sanitize();
+        assert_eq!((c.video_encoder, c.audio_encoder), (VideoEncoderKind::NvencH264, AudioEncoder::Aac));
+    }
+
+    #[test]
+    fn size_estimates() {
+        let mut c = Config::default();
+        assert_eq!(c.est_clip_mb(), None); // target quality: depends on the picture
+        c.rate_control = RateControl::Cbr;
+        c.bitrate_kbps = 40_000;
+        assert_eq!(c.est_clip_mb(), Some(301)); // 60 s of 40 Mbps + 0.2 Mbps audio
+        c.max_memory_mb = MIN_MEMORY_MB;
+        assert!(c.video_memory_bytes() >= 64 * 1_048_576);
+    }
+
+    #[test]
+    fn file_prefix_is_always_a_legal_name() {
+        assert_eq!(clean_prefix("  My: clips? "), "My clips");
+        assert_eq!(clean_prefix("..\\up/there"), "..upthere");
+        assert_eq!(clean_prefix("***"), "LuxReplay");
     }
 
     #[test]
@@ -520,7 +669,9 @@ mod tests {
         b.replay_seconds = 120;
         b.hotkey = "Alt+F9".into();
         assert!(!b.needs_restart(&a));
-        b.quality = Quality::Ultra;
+        b.record_format = RecordFormat::Mkv; // only matters when a clip is written
+        assert!(!b.needs_restart(&a));
+        b.cqp = 18;
         assert!(b.needs_restart(&a));
     }
 
