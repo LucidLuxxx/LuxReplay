@@ -13,7 +13,7 @@ dist/
 *.exe
 *.zip
 
-# FFmpeg libraries (downloaded by tools/get-ffmpeg.ps1)
+# FFmpeg libraries (see "Build from source" in the README)
 third_party/
 
 # local folders used for development

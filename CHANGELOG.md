@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.0-beta.1
+## 1.2.0
 
 - **Optimize for this PC** (Settings > Optimize, or the tray menu): answer a few questions, and a self-playing mini game tests your PC for a few minutes. LuxReplay records it with different settings, measures what each costs the game, and recommends the best quality that leaves headroom. It saves a short clip to check the real file size, then deletes it. A fixed refresh rate, G-SYNC or V-Sync doesn't affect the result. Each test leaves a report that an AI such as ChatGPT or Claude can explain. You see the result and the reasons before anything changes, and only resolution, frame rate, video encoder settings and GPU priority can change.
 - **The optimizer tries encoder options in combination** (preset, multipass, adaptive quantization, B-frames, look-ahead, tuning) instead of in fixed bundles, so one option your PC can't do no longer costs you the others. It also tries another GPU priority, compares every recording with a fresh measurement of the game alone, and shows how many of the clip's frames were lost or repeated. Before it recommends 120 fps, it also records a slower game at 120 and at 60 fps and checks that the clip really gets more new frames.

@@ -31,8 +31,8 @@ fn ffmpeg() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("third_party/ffmpeg");
     if !root.join("VERSION.txt").exists() {
         panic!(
-            "\n\nThe FFmpeg libraries are missing. Run build.bat, or download them once with:\n  \
-             powershell -ExecutionPolicy Bypass -File tools\\get-ffmpeg.ps1\n\n"
+            "\n\nThe FFmpeg libraries are missing from third_party\\ffmpeg.\n\
+             \"Build from source\" in README.md says where to get them.\n\n"
         );
     }
     cc::Build::new().file("src/ff/shim.c").include(root.join("include")).opt_level(2).warnings(false).compile("luxshim");

@@ -255,13 +255,21 @@ workload (it includes the Windows SDK, which is used to embed the icon).
 ```text
 git clone https://github.com/LucidLuxxx/LuxReplay.git
 cd LuxReplay
-build.bat
 ```
 
-`build.bat` downloads the FFmpeg libraries once (`tools\get-ffmpeg.ps1`, pinned version with a checksum), runs
-`cargo build --release` and leaves the exe and its DLLs in `target\release`. Run the
-tests with `cargo test`. To also build the installer, install [Inno Setup](https://jrsoftware.org/isdl.php) (6.3 or newer, 7 works too)
-and run `installer\build-installer.bat`. The release build links the C runtime statically, so it runs on a clean
+The FFmpeg libraries are not in the repository. Download
+[ffmpeg-9.1-full_build-shared.zip](https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build-shared.zip)
+(SHA-256 `d010a19b78d5eae62dca8d4c7f195acd56dae8ed6fb85f72821edd9437da2898`) once and copy these into `third_party\ffmpeg`:
+
+| From the zip | To `third_party\ffmpeg` |
+| --- | --- |
+| `include\libavcodec`, `libavformat`, `libavutil`, `libswresample` | `include\` |
+| `bin\avcodec-*.dll`, `avformat-*.dll`, `avutil-*.dll`, `swresample-*.dll` | `bin\` |
+| everything in `bin\` (only for the tests) | `tools\` |
+| `LICENSE` | `LICENSE.txt` |
+
+Also create `third_party\ffmpeg\VERSION.txt` with the text `9.1`. Then run `cargo build --release`, which leaves the exe and
+its DLLs in `target\release`. Run the tests with `cargo test`. The release build links the C runtime statically, so it runs on a clean
 Windows install without the Visual C++ Redistributable.
 
 ### How it works
