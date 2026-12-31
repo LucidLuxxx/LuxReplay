@@ -294,8 +294,6 @@ Windows install without the Visual C++ Redistributable.
 To change the icon, replace `assets/icon.ico` (multi-size, 16-256 px) and `assets/icon64.rgba` (64x64 raw
 RGBA, used in the Settings window) and rebuild.
 
-Publishing a new version: see [docs/RELEASING.md](docs/RELEASING.md).
-
 ## License
 
 LuxReplay's own code is MIT, see [LICENSE](LICENSE). The downloads include unmodified
