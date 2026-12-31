@@ -5,8 +5,8 @@
 2. **Test:** `cargo test`
 3. **Build:** `cargo build --release`. Both downloads need these seven files from `target\release`: `LuxReplay.exe`,
    the four FFmpeg DLLs, `LICENSE.txt` and `FFmpeg-LICENSE.txt`:
-   - `LuxReplay-Setup-x.y.z.exe`: open `installer\LuxReplay.iss` in [Inno Setup](https://jrsoftware.org/isdl.php) 7 and?
-?     choose *Build > Compile*. It lands in `dist` and takes its version from the exe
+   - `LuxReplay-Setup-x.y.z.exe`: open `installer\LuxReplay.iss` in [Inno Setup](https://jrsoftware.org/isdl.php) 7 and
+     choose *Build > Compile*. It lands in `dist` and takes its version from the exe
    - `LuxReplay-Portable-x.y.z.zip`: the same files zipped
 4. **Try both:** run the portable exe, save a clip and check it has picture and sound (VLC is the most
    forgiving player). Then run the installer, check the Start menu entry and the uninstaller in
