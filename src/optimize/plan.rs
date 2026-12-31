@@ -9,13 +9,19 @@
 //!   4. Frame rate and resolution, from the best the monitor can show downwards, each with the
 //!      encoder's normal effort first and its lightest second. How far a picture missed the limits
 //!      tells which of the following ones can't make it either; those are skipped.
-//!   5. The encoder's effort (preset, multipass, look-ahead) with the picture fixed: halving the range
-//!      finds the highest one that fits in two or three tries.
-//!   6. The quality level. It decides the file size and costs the PC next to nothing, so it is worked
+//!   5. The encoder's options (preset, multipass, adaptive quantization, look-ahead, B-frames, tuning) with
+//!      the picture fixed, in all combinations. A failure also rules out everything that asks for at
+//!      least as much of every option, and a success everything that looks worse, so a handful of tries
+//!      is enough. It matters to try them apart: a single option can be what a PC can't do.
+//!   6. The other GPU priority, which stays only if it clearly helps.
+//!   7. The quality level. It decides the file size and costs the PC next to nothing, so it is worked
 //!      out from the bitrates measured on the way, and from the size limit and memory.
-//!   7. The result once more, for longer. If it doesn't hold, one step down and again.
+//!   8. The result once more, for longer. If it doesn't hold, one step down and again.
+//!
+//! The game alone is measured again before every recording. A graphics card that warms up slows down by
+//! more than two settings differ, and would make whatever comes later look worse.
 
-use crate::config::{Config, Resolution};
+use crate::config::{Config, GpuPriority, Resolution};
 use crate::encopts::*;
 use crate::system::{vendor_family, EncoderCaps};
 use serde::{Deserialize, Serialize};
@@ -217,6 +223,8 @@ impl Yardstick {
             all.push((v / budget.cpu, true, true, format!("LuxReplay takes {v:.0}% of the processor")));
         }
         if let Some(v) = m.encode_ms {
+            // Also when no frame is late yet: HEVC with adaptive quantization at 7.6 of 8.3 ms was fine in a game
+            // at 220 fps, and lost a third of the frames in a heavier one at 120.
             all.push((v / (frame_ms * 0.7), true, true, format!("each frame takes {v:.1} of the {frame_ms:.1} ms there are")));
         }
         let load = all.iter().filter(|x| x.1).map(|x| x.0).fold(0.0, f64::max);
@@ -257,10 +265,11 @@ pub struct Outcome {
 }
 
 /// Copy what the optimizer decides, and nothing else, from one config to another. Everything personal
-/// (hotkeys, folders, sound, monitor, replay length, memory, priorities, ...) stays as it is in `into`.
+/// (hotkeys, folders, sound, monitor, replay length, memory, CPU priority, ...) stays as it is in `into`.
 pub fn merge(into: &mut Config, from: &Config) {
     into.resolution = from.resolution;
     into.fps = from.fps;
+    into.gpu_priority = from.gpu_priority;
     into.set_encoder_settings(from.encoder_settings());
 }
 
@@ -283,52 +292,118 @@ impl Picture {
     }
 }
 
-/// Encoder settings from least to most work, and which of them is the normal one. Settings the
-/// graphics card doesn't have are left out.
+/// Position in one of the lists of choices, which all go from the lightest to the heaviest.
+fn rank(list: &[crate::encopts::Choice], value: &str) -> usize {
+    list.iter().position(|c| c.0 == value).unwrap_or(0)
+}
+
+/// How good the picture gets at the same file size, roughly in percent of bitrate saved. These are rules
+/// of thumb, not measurements: they only decide which of two combinations that both work is preferred.
+fn looks(s: &EncoderSettings) -> f64 {
+    let preset = rank(s.encoder.presets(), &s.preset);
+    if s.encoder.family() != Family::Nvenc {
+        return preset as f64 * 2.0 + if s.b_frames > 0 { 3.0 } else { 0.0 };
+    }
+    let on = |yes: bool, points: f64| if yes { points } else { 0.0 };
+    [0.0, 3.0, 5.0, 8.0, 10.0, 11.5, 12.5][preset.min(6)]
+        + [0.0, 1.5, 2.5][rank(MULTIPASS, &s.multipass).min(2)]
+        + on(s.adaptive_quantization, 4.0)
+        + on(s.b_frames > 0, 4.0)
+        + on(s.lookahead, 2.0)
+        + on(s.tuning == "uhq", 5.0)
+}
+
+/// `b` failed, `strain` times over the limit. Can `a` be left out? A second pass and look-ahead sometimes make
+/// the encoder's work more even (P7 repeated 26 % of the frames with one pass and 17 % with two full ones), so
+/// after a narrow failure only the same with more of the other options is hopeless too.
+fn hopeless(a: &EncoderSettings, b: &EncoderSettings, strain: f64) -> bool {
+    at_least(a, b) && (strain > NARROW || (a.multipass == b.multipass && a.lookahead == b.lookahead))
+}
+
+/// Does `a` ask for at least as much as `b` in every option?
+fn at_least(a: &EncoderSettings, b: &EncoderSettings) -> bool {
+    rank(a.encoder.presets(), &a.preset) >= rank(b.encoder.presets(), &b.preset)
+        && rank(MULTIPASS, &a.multipass) >= rank(MULTIPASS, &b.multipass)
+        && a.adaptive_quantization >= b.adaptive_quantization
+        && a.lookahead >= b.lookahead
+        && a.b_frames >= b.b_frames
+        && (a.tuning == "uhq") >= (b.tuning == "uhq")
+}
+
+/// All combinations worth trying, from the lightest to the best looking, and which of them is the normal
+/// one. Settings the graphics card doesn't have are left out.
 fn efforts(caps: &EncoderCaps) -> (Vec<EncoderSettings>, usize) {
     let normal = EncoderSettings::defaults(caps.kind);
     let with = |preset: &str| EncoderSettings { preset: preset.into(), ..normal.clone() };
-    let (list, at) = match caps.kind.family() {
+    let presets = caps.kind.presets();
+    let mut all = vec![normal.clone()];
+    match caps.kind.family() {
         Family::Nvenc => {
-            let nv = |preset: &str, multipass: &str, lookahead| EncoderSettings { multipass: multipass.into(), lookahead, ..with(preset) };
-            let mut list = vec![
-                EncoderSettings { b_frames: 0, adaptive_quantization: false, ..nv("p1", "disabled", false) },
-                nv("p3", "disabled", false),
-                nv("p4", "qres", false),
-                normal.clone(),
-                nv("p6", "qres", false),
-                nv("p6", "qres", true),
-                nv("p7", "fullres", true),
-            ];
-            if caps.ultra_high_quality && caps.kind.tunings().iter().any(|t| t.0 == "uhq") {
-                list.push(EncoderSettings { tuning: "uhq".into(), b_frames: 4, ..nv("p7", "fullres", true) });
+            for (preset, _) in presets {
+                for (multipass, _) in MULTIPASS {
+                    for options in 0..8 {
+                        let on = |bit: u32| options >> bit & 1 == 1;
+                        all.push(EncoderSettings {
+                            multipass: (*multipass).into(),
+                            adaptive_quantization: on(0),
+                            b_frames: if on(1) { 2 } else { 0 },
+                            lookahead: on(2),
+                            ..with(preset)
+                        });
+                    }
+                }
             }
-            (list, normal.clone())
+            if caps.ultra_high_quality && caps.kind.tunings().iter().any(|t| t.0 == "uhq") {
+                for preset in ["p5", "p6", "p7"] {
+                    for multipass in ["qres", "fullres"] {
+                        all.push(EncoderSettings { tuning: "uhq".into(), b_frames: 4, multipass: multipass.into(), lookahead: true, ..with(preset) });
+                    }
+                }
+            }
         }
         Family::Amf => {
-            let mut list = vec![with("speed"), normal.clone(), with("quality")];
-            list.push(EncoderSettings { b_frames: 2, ..with("quality") });
-            (list, normal.clone())
+            for (preset, _) in presets {
+                all.extend([0, 2].map(|b_frames| EncoderSettings { b_frames, ..with(preset) }));
+            }
         }
-        Family::X264 => (["ultrafast", "superfast", "veryfast", "faster", "fast", "medium"].map(with).to_vec(), normal.clone()),
-        _ => (caps.kind.presets().iter().map(|p| with(p.0)).collect(), normal.clone()),
-    };
+        // The slower ones take far too much of the processor next to a game.
+        Family::X264 => all.extend(presets[..6].iter().map(|p| with(p.0))),
+        _ => all.extend(presets.iter().map(|p| with(p.0))),
+    }
     let fit = |mut s: EncoderSettings| {
         caps.fit(&mut s);
         s
     };
-    let mut list: Vec<_> = list.into_iter().map(fit).collect();
-    list.dedup();
-    let at = fit(at);
-    let normal = list.iter().position(|s| *s == at).unwrap_or(list.len() / 2);
-    (list, normal)
+    let mut list: Vec<EncoderSettings> = Vec::new();
+    for s in all.into_iter().map(fit) {
+        if !list.contains(&s) {
+            list.push(s);
+        }
+    }
+    list.sort_by(|a, b| looks(a).total_cmp(&looks(b)));
+    let normal = fit(normal);
+    let at = list.iter().position(|s| *s == normal).unwrap_or(0);
+    (list, at)
 }
 
 fn effort_name(s: &EncoderSettings) -> String {
     let preset = s.encoder.presets().iter().find(|p| p.0 == s.preset).map_or(s.preset.as_str(), |p| p.1);
-    let preset = preset.split(':').next().unwrap_or(preset);
-    let extra = if s.tuning == "uhq" { ", Ultra High Quality" } else if s.lookahead { ", look-ahead" } else { "" };
-    format!("{preset}{extra}")
+    let mut name = preset.split(':').next().unwrap_or(preset).to_string();
+    if s.encoder.family() == Family::Nvenc {
+        let passes = match s.multipass.as_str() { "qres" => "two passes", "fullres" => "two full passes", _ => "" };
+        let extras = [
+            (s.tuning == "uhq", "Ultra High Quality"),
+            (!passes.is_empty(), passes),
+            (s.adaptive_quantization, "adaptive quantization"),
+            (s.b_frames > 0, "B-frames"),
+            (s.lookahead, "look-ahead"),
+        ];
+        let extras: Vec<_> = extras.iter().filter(|x| x.0).map(|x| x.1).collect();
+        name += &if extras.is_empty() { " without extras".to_string() } else { format!(" with {}", extras.join(", ")) };
+    } else if s.encoder.family() == Family::Amf && s.b_frames > 0 {
+        name += " with B-frames";
+    }
+    name
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -342,6 +417,8 @@ struct Tried {
     choice: Choice,
     measured: Measured,
     judged: Judgement,
+    /// Percent of the game's fps, compared with the game alone right before.
+    cost: f64,
 }
 
 struct Search<'a> {
@@ -357,13 +434,22 @@ struct Search<'a> {
     quality: i32,
     /// Share of the size limit to aim for; less than 1 when a saved clip came out too large.
     trim: f64,
+    gpu_priority: GpuPriority,
     steps: Vec<Step>,
     reasons: Vec<String>,
     tried: Vec<Tried>,
 }
 
 /// Recordings between two measurements of the game alone: PCs get slower as they warm up.
-const BASE_EVERY: u32 = 4;
+const BASE_EVERY: u32 = 1;
+/// Combinations of encoder options to try at most, each takes about 15 seconds.
+const MOST_TRIES: u32 = 8;
+/// A combination that looks better by less than this isn't worth trying; see `looks`.
+const WORTH_IT: f64 = 1.0;
+/// A failure up to this many times over the limit is a narrow one.
+const NARROW: f64 = 1.5;
+/// Share of repeated frames that is worth mentioning.
+const NOTICEABLE: f64 = 0.05;
 
 pub fn search(bench: &mut dyn Bench, pc: &Machine, start: &Config, answers: &Answers) -> Result<Outcome, Stop> {
     let base = bench.baseline()?;
@@ -378,6 +464,7 @@ pub fn search(bench: &mut dyn Bench, pc: &Machine, start: &Config, answers: &Ans
         since_base: 0,
         quality: 0,
         trim: 1.0,
+        gpu_priority: start.gpu_priority,
         steps: Vec::new(),
         reasons: Vec::new(),
         tried: Vec::new(),
@@ -404,6 +491,7 @@ impl Search<'_> {
         };
         if fits {
             choice = self.raise_effort(choice)?;
+            self.try_priority(choice)?;
         }
         self.choose_quality(choice);
         let (choice, last) = self.confirm(choice)?;
@@ -540,7 +628,7 @@ impl Search<'_> {
         s.cqp = quality(s.cqp);
         s.target_quality = quality(s.target_quality);
         caps.fit(&mut s);
-        let mut cfg = Config { resolution: p.resolution, fps: p.fps, ..self.start.clone() };
+        let mut cfg = Config { resolution: p.resolution, fps: p.fps, gpu_priority: self.gpu_priority, ..self.start.clone() };
         cfg.set_encoder_settings(s);
         cfg.sanitize();
         cfg
@@ -553,9 +641,12 @@ impl Search<'_> {
         let old = &self.yard.base;
         let differ = |a: f64, b: f64| if a.max(b) > 0.0 { (a - b).abs() / a.max(b) * 100.0 } else { 0.0 };
         let (fps, low) = (differ(old.game_fps, new.game_fps), differ(old.game_low, new.game_low));
-        self.yard.noise = (self.yard.noise.0.max(fps).min(3.0), self.yard.noise.1.max(low).min(8.0));
-        let result = format!("{:.0} fps, slowest moments {:.0} fps", new.game_fps, new.game_low);
-        self.steps.push(Step { what: "The game without recording".into(), result, ok: true });
+        // Only the first two follow each other directly; later ones also differ by how warm the PC is.
+        if self.steps.is_empty() {
+            self.yard.noise = (fps.min(3.0), low.min(8.0));
+            let result = format!("{:.0} fps, slowest moments {:.0} fps (measured again before every recording)", new.game_fps, new.game_low);
+            self.steps.push(Step { what: "The game without recording".into(), result, ok: true });
+        }
         self.yard.base = new;
         self.since_base = 0;
         Ok(())
@@ -569,7 +660,7 @@ impl Search<'_> {
         let yard = &self.yard;
         let unclear = |m: &Measured| {
             let j = yard.judge(m, cfg);
-            (0.75..if j.jumpy { 3.0 } else { 1.35 }).contains(&j.strain)
+            (0.85..if j.jumpy { 3.0 } else { 1.2 }).contains(&j.strain)
         };
         let m = self.bench.record(cfg, what, long, &unclear)?;
         let j = self.yard.judge(&m, cfg);
@@ -583,6 +674,9 @@ impl Search<'_> {
                 let mut parts = vec![format!("game {:.0} fps ({:.1}% less)", m.game_fps, self.yard.losses(m).0)];
                 parts.extend(m.encoder.map(|v| format!("encoder {v:.0}% busy")));
                 parts.push(format!("{:.0} Mbps", m.mbps));
+                let share = |v: f64, what: &str| (v >= 0.005).then(|| format!("{:.0}% of the clip's frames {what}", v * 100.0));
+                parts.extend(share(m.lost, "lost"));
+                parts.extend(share(m.repeated, "repeated"));
                 parts.join(", ")
             }
         };
@@ -600,7 +694,8 @@ impl Search<'_> {
         let what = format!("{}, {}, {}", self.pictures[c.picture].name(), c.encoder.label(), effort_name(&cfg.encoder_settings()));
         let (measured, judged) = self.measure(&cfg, &what, false)?;
         self.note(what, &measured, &judged);
-        self.tried.push(Tried { choice: c, measured, judged: judged.clone() });
+        let cost = self.yard.losses(&measured).0;
+        self.tried.push(Tried { choice: c, measured, judged: judged.clone(), cost });
         Ok(judged)
     }
 
@@ -688,8 +783,25 @@ impl Search<'_> {
 
     fn explain_picture(&mut self, picture: usize) {
         let name = self.pictures[picture].name();
+        let fps = self.pictures[picture].fps;
+        let found = self.tried.iter().rev().find(|t| t.choice.picture == picture && t.judged.ok());
+        let repeated = found.map_or(0.0, |t| t.measured.repeated);
         if picture == 0 {
-            self.reasons.push(format!("{name}: your PC has room for the best picture that was allowed."));
+            self.reasons.push(if repeated < NOTICEABLE {
+                format!("{name}: your PC has room for the best picture that was allowed.")
+            } else {
+                format!("{name}: the best picture that was allowed, and it stays within the limits.")
+            });
+        }
+        if repeated >= NOTICEABLE {
+            let new = fps as f64 * (1.0 - repeated);
+            let mut text = format!("Not every frame is a new one: about {new:.0} of {fps} per second are, because Windows delivers fewer while the graphics card is full.");
+            if fps > 60 {
+                text += " In games that run slower than the test, it is fewer. For those, 60 fps is the better choice.";
+            }
+            self.reasons.push(text);
+        }
+        if picture == 0 {
             return;
         }
         let why = self.tried.iter().rev().find(|t| t.choice.picture < picture && t.measured.failed.is_none()).map(|t| (self.pictures[t.choice.picture].name(), t.judged.why.clone()));
@@ -706,31 +818,91 @@ impl Search<'_> {
         best.map_or(Choice { encoder: VideoEncoderKind::X264, picture: self.pictures.len() - 1, effort: 0 }, |t| t.choice)
     }
 
+    /// The best looking combination of encoder options that fits.
     fn raise_effort(&mut self, found: Choice) -> Result<Choice, Stop> {
-        let (list, normal) = efforts(&self.caps(found.encoder));
+        let (list, _) = efforts(&self.caps(found.encoder));
         // More effort looks a little better, but not if the clip gets less smooth for it.
         let now = self.tried.iter().find(|t| t.choice == found).map_or(0.0, |t| t.measured.repeated);
-        self.yard.repeats = (now + 0.02).clamp(0.03, 0.10);
-        // Known to fit, and known (or taken) not to.
+        self.yard.repeats = (now + 0.03).clamp(0.03, 0.10);
         let mut fits = found.effort;
-        let mut too_much = if found.effort < normal { normal } else { list.len() };
-        while too_much - fits > 1 {
-            let middle = (fits + too_much) / 2;
-            if self.try_out(Choice { effort: middle, ..found })?.ok() {
-                fits = middle;
+        let mut failed: Vec<(usize, f64)> = self.tried.iter().filter(|t| Choice { effort: found.effort, ..t.choice } == found && !t.judged.ok()).map(|t| (t.choice.effort, t.judged.strain)).collect();
+        let mut complete = false;
+        for tries in 0..MOST_TRIES {
+            let left: Vec<usize> = (fits + 1..list.len())
+                .filter(|&i| looks(&list[i]) >= looks(&list[fits]) + WORTH_IT && !failed.iter().any(|&(f, strain)| hopeless(&list[i], &list[f], strain)))
+                .collect();
+            // The best of all first: a strong PC is done at once. Then halve what is left.
+            let Some(&next) = (if tries == 0 { left.last() } else { left.get(left.len() / 2) }) else {
+                complete = true;
+                break;
+            };
+            let j = self.try_out(Choice { effort: next, ..found })?;
+            if j.ok() {
+                fits = next;
             } else {
-                too_much = middle;
+                failed.push((next, j.strain));
             }
         }
         let name = effort_name(&list[fits]);
-        self.reasons.push(if too_much == list.len() {
-            format!("{name}: the most careful encoding there is, and your PC still has room.")
-        } else {
-            let next = Choice { effort: too_much, ..found };
-            let why = self.tried.iter().find(|t| t.choice == next).map_or("it is too much".to_string(), |t| t.judged.why.clone());
-            format!("{name}: one step more ({}), and {why}.", effort_name(&list[too_much]))
+        // The least that was too much says best where the limit is.
+        let limit = failed.iter().map(|(f, _)| f).filter(|&&f| looks(&list[f]) > looks(&list[fits])).min();
+        let why = limit.and_then(|&f| self.tried.iter().find(|t| t.choice == Choice { effort: f, ..found }).map(|t| (f, t.judged.why.clone())));
+        self.reasons.push(match why {
+            None if complete => format!("{name}: the most careful encoding there is, and your PC still has room."),
+            None => format!("{name}: the best combination of encoder options that worked."),
+            Some((f, why)) => format!("{name}: the best combination of encoder options that worked. With {}, {why}.", effort_name(&list[f])),
         });
         Ok(Choice { effort: fits, ..found })
+    }
+
+    /// Does the graphics card do better when the recorder's work has another priority? On most PCs it makes
+    /// no difference, so it only changes for a clear gain. (The processor's isn't tried: LuxReplay needs
+    /// less than 1 % of it with a graphics card encoder, and its threads go first anyway.)
+    fn try_priority(&mut self, c: Choice) -> Result<(), Stop> {
+        let Some((before, cost)) = self.tried.iter().find(|t| t.choice == c).map(|t| (t.measured.clone(), t.cost)) else { return Ok(()) };
+        let old = self.gpu_priority;
+        let new = if old == GpuPriority::High { GpuPriority::Normal } else { GpuPriority::High };
+        let name = |p: GpuPriority| p.label().trim_end_matches(" (default)");
+        self.gpu_priority = new;
+        let cfg = self.config(c);
+        let what = format!("The same with GPU priority {}", name(new));
+        let (m, j) = self.measure(&cfg, &what, false)?;
+        let new_cost = self.yard.losses(&m).0;
+        self.note(what, &m, &j);
+        let clear = 1.0 + self.yard.noise.0;
+        let bad = |m: &Measured| m.lost + m.repeated;
+        let smoother = bad(&m) + 0.02 <= bad(&before) && new_cost <= cost + clear;
+        let faster = new_cost + clear <= cost && bad(&m) <= bad(&before) + 0.005;
+        if j.ok() && (smoother || faster) {
+            let gain = if smoother { "clips are smoother with it" } else { "games are faster with it" };
+            self.reasons.push(format!("GPU priority {}: {gain} than with {}.", name(new), name(old)));
+        } else {
+            self.gpu_priority = old;
+            self.reasons.push(format!(
+                "GPU priority stays at {}: {} was no clear gain (the game lost {new_cost:.1}% instead of {cost:.1}%, and {:.1}% instead of {:.1}% of the clip's frames were lost or repeated).",
+                name(old), name(new), bad(&m) * 100.0, bad(&before) * 100.0
+            ));
+        }
+        Ok(())
+    }
+
+    /// People expect better settings to cost more fps. Mostly they don't, and that needs saying.
+    fn explain_cost(&mut self) {
+        let worked = || self.tried.iter().filter(|t| t.measured.failed.is_none());
+        let least = worked().map(|t| t.cost).fold(f64::MAX, f64::min);
+        let most = worked().map(|t| t.cost).fold(0.0, f64::max);
+        if worked().count() < 3 || most - least > 3.0 {
+            return;
+        }
+        let mut text = format!(
+            "All settings cost the game about the same, {least:.1} to {most:.1}% of its fps, because {:.1}% is the price of capturing the screen and the video encoder is a separate part of the graphics card.",
+            self.yard.floor.0
+        );
+        let worst = worked().map(|t| t.measured.lost + t.measured.repeated).fold(0.0, f64::max);
+        if worst >= 0.03 {
+            text += &format!(" Settings that are too high show in the clip instead: up to {:.0}% of its frames were lost or repeated.", worst * 100.0);
+        }
+        self.reasons.push(text);
     }
 
     /// Better quality only makes files larger, so it follows from the bitrate that was measured.
@@ -750,6 +922,14 @@ impl Search<'_> {
         // At its ceiling the encoder lowers the quality by itself, and only where it has to.
         let worse = if f.max_bitrate { 0 } else { 8 };
         self.quality = (-room).clamp(-better, worse);
+        // At the ceiling the encoder gives each frame what is left, whatever quality it is asked for.
+        if f.max_bitrate && measured >= most * 0.95 {
+            self.reasons.push(format!(
+                "The maximum bitrate of {:.0} Mbps decides the quality in action as fast as in the test, which used all of it. A better quality level would only show in calmer scenes.",
+                most / 1000.0
+            ));
+            return;
+        }
         self.reasons.push(match self.quality {
             q if q < 0 => format!("Higher quality than normal: the fast test scene took {:.0} Mbps, which leaves room for it.", t.measured.mbps),
             0 => format!("Normal quality: the fast test scene took {:.0} Mbps, and up to {:.0} fit your limits.", t.measured.mbps, most / 1000.0),
@@ -770,7 +950,8 @@ impl Search<'_> {
             let holds = judged.strain <= 1.15;
             // Nothing is near its limit, and yet it failed? Then something else may have got in the way.
             let odd = !holds && measured.failed.is_none() && judged.load <= 1.0;
-            let t = Tried { choice: c, measured, judged };
+            let cost = self.yard.losses(&measured).0;
+            let t = Tried { choice: c, measured, judged, cost };
             if best.as_ref().is_none_or(|b| holds || t.judged.strain < b.judged.strain) {
                 best = Some(t);
             }
@@ -787,12 +968,14 @@ impl Search<'_> {
                 repeated = true;
                 continue;
             }
-            let normal = efforts(&self.caps(c.encoder)).1;
             let next = match c.effort {
                 0 if c.picture + 1 < self.pictures.len() => Choice { picture: c.picture + 1, ..c },
                 0 => break,
-                e if e > normal => Choice { effort: normal, ..c },
-                e => Choice { effort: e / 2, ..c },
+                // The next best one that worked, or the lightest.
+                e => {
+                    let lower = self.tried.iter().filter(|t| t.judged.ok() && t.choice.effort < e && Choice { effort: e, ..t.choice } == c);
+                    Choice { effort: lower.map(|t| t.choice.effort).max().unwrap_or(0), ..c }
+                }
             };
             c = next;
         }
@@ -813,8 +996,9 @@ impl Search<'_> {
         if let Some(e) = &last.measured.failed {
             return Err(Stop::Failed(format!("Recording didn't work reliably: {e}")));
         }
+        self.explain_cost();
         let config = self.config(c);
-        let cost_after = loss(self.yard.base.game_fps, last.measured.game_fps);
+        let cost_after = last.cost;
         let caution = if last.judged.strain > 1.15 {
             Some(format!("Recording is hard work for this PC: even with these settings, {}. They are the ones that came closest.", last.judged.why))
         } else {
@@ -894,12 +1078,17 @@ mod tests {
         repeats: f64,
         /// How much larger than the ceiling clips really come out.
         overshoot: f64,
+        /// Percent the game gets slower with every measurement, as the PC warms up.
+        drift: f64,
+        /// Share of repeated frames with adaptive quantization, unless the GPU priority is High.
+        aq_repeats: f64,
+        high_helps: bool,
         cancel_after: u32,
     }
 
     impl Default for Fake {
         fn default() -> Self {
-            Fake { game_fps: 160.0, capture: 1.0, encoder: 1500.0, drag: 4.0, broken: None, mbps: 25.0, jitter: 0.0, runs: Cell::new(0), recorded: Vec::new(), cancel_after: 1000, overshoot: 1.0, repeats: 0.0, blips: Cell::new(0) }
+            Fake { game_fps: 160.0, capture: 1.0, encoder: 1500.0, drag: 4.0, broken: None, mbps: 25.0, jitter: 0.0, runs: Cell::new(0), recorded: Vec::new(), cancel_after: 1000, overshoot: 1.0, repeats: 0.0, blips: Cell::new(0), drift: 0.0, aq_repeats: 0.0, high_helps: false }
         }
     }
 
@@ -910,7 +1099,7 @@ mod tests {
         }
 
         fn game(&self, loss: f64) -> Measured {
-            let fps = self.game_fps * (1.0 - loss / 100.0) * self.wobble();
+            let fps = self.game_fps * (1.0 - loss / 100.0) * self.wobble() * (1.0 - self.drift / 100.0).powi(self.runs.get() as i32);
             Measured { game_fps: fps, game_low: fps * 0.7, ..Measured::default() }
         }
     }
@@ -953,6 +1142,9 @@ mod tests {
             }
             if s.lookahead {
                 m.repeated = self.repeats;
+            }
+            if s.adaptive_quantization && !(self.high_helps && cfg.gpu_priority == GpuPriority::High) {
+                m.repeated += self.aq_repeats;
             }
             if long && self.blips.get() > 0 {
                 self.blips.set(self.blips.get() - 1);
@@ -1083,6 +1275,52 @@ mod tests {
     }
 
     #[test]
+    fn one_option_the_pc_cannot_do_does_not_cost_the_others() {
+        let c = run(&mut Fake { encoder: 1e6, aq_repeats: 0.17, ..Fake::default() }, &nvidia(), &Answers::default()).config;
+        assert_eq!((c.preset.as_str(), c.b_frames, c.lookahead, c.adaptive_quantization), ("p7", 2, true, false));
+    }
+
+    #[test]
+    fn a_narrow_failure_rules_out_less_than_a_clear_one() {
+        let list = efforts(&EncoderCaps::full(Enc::NvencH264)).0;
+        let find = |preset: &str, multipass: &str, lookahead| list.iter().find(|s| s.preset == preset && s.multipass == multipass && s.lookahead == lookahead && s.adaptive_quantization && s.b_frames > 0).unwrap();
+        let failed = find("p5", "qres", false);
+        for (heavier, narrow) in [(find("p6", "qres", false), true), (find("p5", "fullres", false), false), (find("p5", "qres", true), false)] {
+            assert!(hopeless(heavier, failed, 3.0));
+            assert_eq!(hopeless(heavier, failed, 1.2), narrow);
+        }
+        assert!(!hopeless(find("p4", "fullres", true), failed, 3.0), "a lighter preset may still work");
+    }
+
+    #[test]
+    fn the_reasons_are_honest_about_repeated_frames_and_the_ceiling() {
+        let says = |fake: &mut Fake, text: &str| run(fake, &nvidia(), &Answers::default()).reasons.iter().any(|r| r.contains(text));
+        let strong = || Fake { encoder: 1e6, ..Fake::default() };
+        assert!(says(&mut strong(), "has room for the best picture") && !says(&mut strong(), "Not every frame"));
+        let mut repeating = Fake { aq_repeats: 0.08, ..strong() };
+        assert!(says(&mut repeating, "about 110 of 120"));
+        assert!(!says(&mut repeating, "has room for the best picture"));
+        assert!(says(&mut Fake { mbps: 200.0, ..strong() }, "decides the quality") && !says(&mut strong(), "decides the quality"));
+    }
+
+    #[test]
+    fn a_pc_that_slows_down_gets_the_same_result() {
+        let config = |drift| run(&mut Fake { drift, encoder: 1e6, ..Fake::default() }, &nvidia(), &Answers { priority: Priority::Games, ..Answers::default() }).config;
+        assert_eq!(config(0.0), config(0.8));
+    }
+
+    #[test]
+    fn the_gpu_priority_only_changes_when_that_helps() {
+        let fake = |high_helps| Fake { encoder: 1e6, aq_repeats: 0.06, high_helps, ..Fake::default() };
+        // (what is repeated with the normal options is taken as given, so they are kept)
+        let start = Config::default();
+        assert_eq!(run_from(&mut fake(true), &nvidia(), &Answers::default(), &start).config.gpu_priority, GpuPriority::High);
+        let o = run_from(&mut fake(false), &nvidia(), &Answers::default(), &start);
+        assert_eq!(o.config.gpu_priority, GpuPriority::Normal);
+        assert!(o.reasons.iter().any(|r| r.contains("no clear gain")), "{:?}", o.reasons);
+    }
+
+    #[test]
     fn a_saved_clip_that_is_too_large_lowers_the_bitrate() {
         let answers = Answers { size_limit: Some(SizeLimit { mb: 100, seconds: 60 }), ..Answers::default() };
         let mut fake = Fake { overshoot: 1.3, mbps: 200.0, ..Fake::default() };
@@ -1162,7 +1400,7 @@ mod tests {
         let mut merged = mine.clone();
         merge(&mut merged, &o.config);
         assert_eq!(merged, o.config, "the search itself changed something else too");
-        let allowed = ["resolution", "fps", "video_encoder", "rate_control", "bitrate_kbps", "max_bitrate_kbps", "cqp", "target_quality", "preset", "tuning", "multipass", "profile", "lookahead", "adaptive_quantization", "b_frames"];
+        let allowed = ["resolution", "fps", "video_encoder", "rate_control", "bitrate_kbps", "max_bitrate_kbps", "cqp", "target_quality", "preset", "tuning", "multipass", "profile", "lookahead", "adaptive_quantization", "b_frames", "gpu_priority"];
         for key in crate::debug::checks::changed_keys(&mine, &merged) {
             assert!(allowed.contains(&key.as_str()), "{key} was changed");
         }

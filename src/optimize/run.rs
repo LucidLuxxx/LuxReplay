@@ -24,10 +24,13 @@ use windows::Win32::System::Threading::NORMAL_PRIORITY_CLASS;
 /// Before measuring: the encoder, the replay buffer and the graphics card's clock settle down.
 const SETTLE: Duration = Duration::from_millis(2500);
 /// Before the very first one: the graphics card gets warm and its clock drops a little.
-const WARM_UP: Duration = Duration::from_secs(4);
+const WARM_UP: Duration = Duration::from_secs(10);
 /// Seconds per measurement; an unclear one goes on up to LONG.
 const SHORT: u32 = 6;
 const LONG: u32 = 12;
+/// The game alone is measured often, and varies little.
+const BASE: u32 = 4;
+const BASE_SETTLE: Duration = Duration::from_millis(1500);
 
 /// `--benchmark`
 pub fn conduct() {
@@ -248,7 +251,7 @@ struct Real {
 impl Real {
     fn show(&mut self, what: &str) {
         self.step += 1;
-        let text = format!("Step {} of about 12: {what}", self.step);
+        let text = format!("Step {} of 8 to 16: {what}", self.step);
         self.scene.show(&text);
         crate::log!("step {}: {}", self.step, what);
     }
@@ -258,7 +261,7 @@ impl Real {
         // Something else came to the front? Then the figures are worth nothing. Once is forgiven.
         let mut again = true;
         loop {
-            self.scene.play(SETTLE)?;
+            self.scene.play(if p.is_some() { SETTLE } else { BASE_SETTLE })?;
             let (m, timing, segment) = self.measure_once(what, p, long, unclear)?;
             if timing.disturbed && again {
                 crate::log!("another window came to the front, measuring again");
@@ -279,7 +282,7 @@ impl Real {
         self.scene.order(&Order::Start);
         let began = Instant::now();
         let (mut encoder, mut cpu) = (Vec::new(), Vec::new());
-        let mut end = if long { LONG } else { SHORT };
+        let mut end = if p.is_none() { BASE } else if long { LONG } else { SHORT };
         let mut second = 0;
         loop {
             second += 1;
@@ -318,7 +321,7 @@ impl Real {
 
 impl Bench for Real {
     fn baseline(&mut self) -> Result<Measured, Stop> {
-        self.show("the game without recording");
+        self.scene.show("The game without recording, to compare with");
         self.measure("the game without recording", None, false, &|_| false)
     }
 
@@ -328,6 +331,7 @@ impl Bench for Real {
         c.capture_mic = false; // costs nothing worth measuring, and nobody expects to be recorded now
         c.replay_seconds = 12; // enough for the test clip
         c.auto_memory = true;
+        app::use_recorder_priorities(&c);
         let failed = |e: String| Ok(Measured { failed: Some(e), ..Measured::default() });
         let p = match Pipeline::start(&c) {
             Ok(p) => p,

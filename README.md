@@ -93,7 +93,7 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 
 **Settings > Optimize** (or the tray menu) finds the best recording settings by trying them out. Answer a few questions (what
 matters most, highest frame rate, smooth or sharp, whether clips must play everywhere, and optionally how large a clip may get)
-and press **Test my PC**. A mini game then plays by itself in full screen for about two to four minutes while LuxReplay records
+and press **Test my PC**. A mini game then plays by itself in full screen for about three to six minutes while LuxReplay records
 it with one group of settings after the other. **Esc** cancels. Close your games first; the picture moves fast and flashes.
 
 It measures the game's average and slowest frame rate with and without recording, lost and repeated frames in the clip, and how
@@ -102,15 +102,25 @@ busy the graphics card's encoder and the processor are. What costs most is decid
 1. The game alone, and the smallest possible recording. Capturing the screen costs a little whatever the settings, and that part
    isn't held against better ones.
 2. Frame rate and resolution, from the best your monitor can show downwards until your PC has headroom.
-3. The encoder's preset, multipass and look-ahead: as high as fits (P5 becomes P6 if there is room).
-4. The quality level and maximum bitrate, from the measured bitrate, your size limit and the memory the replay may use.
-5. The result once more, for longer. If it doesn't hold, it goes a step down. This time a 10-second clip is really saved to your
+3. The encoder's preset, multipass, adaptive quantization, B-frames, look-ahead and tuning, in combination: the best looking one
+   that works. What clearly fails rules out everything heavier, so about eight tries are enough. Which of two working combinations
+   looks better follows from rules of thumb; the test doesn't measure picture quality.
+4. The other GPU priority (High, or Normal if you use High). It only changes if that clearly helps.
+5. The quality level and maximum bitrate, from the measured bitrate, your size limit and the memory the replay may use.
+6. The result once more, for longer. If it doesn't hold, it goes a step down. This time a 10-second clip is really saved to your
    clips folder, to check its size, length and sound, and deleted again. If it is above your size limit, the bitrate goes down.
+
+The game alone is measured again before every recording, because a graphics card slows down a little as it warms up.
+
+**Better settings often cost the game no extra fps.** The video encoder is a separate part of the graphics card, and most of the cost
+is capturing the screen. Settings that are too high damage the clip instead: frames are lost or repeated. The result shows both.
+
+CPU priority isn't tried, because with a graphics card encoder LuxReplay needs less than 1% of the processor.
 
 Lossless is left out on purpose: such clips are often ten times larger or more, don't fit into memory and don't play in many programs.
 
 You then see your settings next to the recommended ones, with the reasons. **Nothing changes until you press *Use these settings*,**
-and only resolution, frame rate and video encoder settings ever do. Hotkeys, folders, sound, microphone, monitor, replay length
+and only resolution, frame rate, video encoder settings and GPU priority ever do. Hotkeys, folders, sound, microphone, monitor, replay length
 and everything else stay as they are.
 
 Everything is logged from the first second. After each test, also a failed one, a report is saved in `LuxReplay-Reports` in your

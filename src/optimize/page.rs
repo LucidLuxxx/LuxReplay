@@ -134,9 +134,9 @@ impl OptimizePage {
             });
         });
         card(ui, "Test", |ui| {
-            ui.add(egui::Label::new("A mini game plays by itself in full screen for about two to four minutes, while LuxReplay records it with different settings and measures what that costs. You don't have to do anything.").wrap());
+            ui.add(egui::Label::new("A mini game plays by itself in full screen for about three to six minutes, while LuxReplay records it with different settings and measures what that costs. You don't have to do anything.").wrap());
             ui.add_space(4.0);
-            hint(ui, "Close your games first, and leave the PC alone meanwhile. The picture moves fast and flashes. Recording pauses during the test, and what is in the replay buffer now is lost. Only resolution, frame rate and video encoder settings are optimized; everything else, such as hotkeys, folders and sound, stays as it is. You see the result before anything changes.");
+            hint(ui, "Close your games first, and leave the PC alone meanwhile. The picture moves fast and flashes. Recording pauses during the test, and what is in the replay buffer now is lost. Only resolution, frame rate, video encoder settings and GPU priority are optimized; everything else, such as hotkeys, folders and sound, stays as it is. You see the result before anything changes.");
             ui.add_space(8.0);
             let sel = ui.visuals().selection;
             let start = egui::Button::new(RichText::new("Test my PC").strong().color(sel.stroke.color)).fill(sel.bg_fill).min_size(egui::vec2(140.0, 34.0));
