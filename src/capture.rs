@@ -35,7 +35,11 @@ pub const SPARE_SLOTS: usize = 8;
 /// Buffers Windows captures into. While a game keeps the graphics card busy, a buffer stays in use for
 /// several frames, and Windows skips frames when none is free. With 3, demanding encoder presets lost
 /// a quarter of a 226 fps game's frames and clips got repeats; with 6 almost none are lost.
-const CAPTURE_BUFFERS: i32 = 6;
+/// Above 60 fps more buffers bring no more frames. There they only made each frame wait 8 ms in the
+/// encoder instead of 0.1 (P1 without B-frames).
+fn capture_buffers(fps: u32) -> i32 {
+    if fps > 60 { 3 } else { 6 }
+}
 
 /// Where frames go, for the debug log and the debug terminal (a few relaxed atomic adds per frame).
 #[derive(Default)]
@@ -746,10 +750,11 @@ impl Capture {
         let dxgi: IDXGIDevice = src.gpu.device.cast()?;
         let winrt_dev: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
         let size = src.item.Size()?;
+        let buffers = capture_buffers(fps);
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_dev,
             fmt,
-            CAPTURE_BUFFERS,
+            buffers,
             size,
         )?;
 
@@ -792,7 +797,7 @@ impl Capture {
             let cs = frame.ContentSize()?;
             if cs.Width != st.last_size.Width || cs.Height != st.last_size.Height {
                 st.last_size = cs;
-                pool.Recreate(dev_cb.get(), fmt, CAPTURE_BUFFERS, cs)?;
+                pool.Recreate(dev_cb.get(), fmt, buffers, cs)?;
             }
 
             let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
