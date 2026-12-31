@@ -54,6 +54,9 @@ and a current driver. Developed and tested on NVIDIA; AMD and Intel are untested
 
 See the [README](https://github.com/LucidLuxxx/LuxReplay#readme) for settings and troubleshooting.
 
+**License:** LuxReplay is free software under the GNU GPL, version 3 or later. The downloads include unmodified FFmpeg 9.1
+libraries, also under the GPL ([FFmpeg source](https://github.com/FFmpeg/FFmpeg/tree/n9.1)).
+
 **SHA-256**
 ```
 LuxReplay-Portable-X.Y.Z.zip       <paste hash>

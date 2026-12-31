@@ -26,6 +26,7 @@
 - New file name prefix setting.
 - Clips now end at the moment you press the hotkey.
 - The download is larger because it includes the FFmpeg libraries.
+- LuxReplay is now licensed under the GNU GPL, version 3 or later, instead of the MIT License.
 
 ## 1.1.2
 

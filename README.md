@@ -298,6 +298,12 @@ Publishing a new version: see [docs/RELEASING.md](docs/RELEASING.md).
 
 ## License
 
-LuxReplay's own code is MIT, see [LICENSE](LICENSE). The downloads include unmodified
+Copyright (C) 2026 Josh
+
+LuxReplay is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as
+published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It comes
+without any warranty. See [LICENSE](LICENSE). Versions before 1.2.0 were released under the MIT License.
+
+The downloads include unmodified
 [FFmpeg](https://ffmpeg.org) 9.1 libraries (the [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) full build, which contains x264),
 licensed under the GPL version 3; the licence is included as `FFmpeg-LICENSE.txt`.

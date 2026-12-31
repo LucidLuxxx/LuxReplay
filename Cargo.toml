@@ -3,6 +3,7 @@ name = "luxreplay"
 version = "1.2.0"
 edition = "2021"
 publish = false
+license = "GPL-3.0-or-later"
 readme = "README.md"
 description = "LuxReplay - tiny instant-replay recorder: hardware-encoded rolling buffer, hotkey saves the last N minutes"
 
