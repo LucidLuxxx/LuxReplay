@@ -251,7 +251,7 @@ struct Real {
 impl Real {
     fn show(&mut self, what: &str) {
         self.step += 1;
-        let text = format!("Step {} of 8 to 16: {what}", self.step);
+        let text = format!("Step {} of 8 to 18: {what}", self.step);
         self.scene.show(&text);
         crate::log!("step {}: {}", self.step, what);
     }
@@ -320,6 +320,21 @@ impl Real {
 }
 
 impl Bench for Real {
+    fn slow_down(&mut self, fps: f64) -> Result<(), Stop> {
+        self.scene.show("Making the game more demanding...");
+        self.scene.order(&Order::Slower(fps));
+        match self.scene.wait(Duration::from_secs(60))? {
+            Answer::Calibrated { fps, .. } => crate::log!("the test scene now runs at {:.0} fps", fps),
+            _ => return Err(Stop::Failed("The test scene is confused.".into())),
+        }
+        Ok(())
+    }
+
+    fn speed_up(&mut self) -> Result<(), Stop> {
+        self.scene.order(&Order::Back);
+        Ok(())
+    }
+
     fn baseline(&mut self) -> Result<Measured, Stop> {
         self.scene.show("The game without recording, to compare with");
         self.measure("the game without recording", None, false, &|_| false)

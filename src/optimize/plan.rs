@@ -137,6 +137,9 @@ pub trait Bench {
     /// The game while recording with `cfg`. `unclear` says that a result is too close to call; then
     /// it is worth measuring for longer. The `long` one, at the end, also saves a clip.
     fn record(&mut self, cfg: &Config, what: &str, long: bool, unclear: &dyn Fn(&Measured) -> bool) -> Result<Measured, Stop>;
+    /// Makes the game run at about so many fps, like a more demanding one, until `speed_up`.
+    fn slow_down(&mut self, fps: f64) -> Result<(), Stop>;
+    fn speed_up(&mut self) -> Result<(), Stop>;
 }
 
 pub struct Machine {
@@ -450,6 +453,13 @@ const WORTH_IT: f64 = 1.0;
 const NARROW: f64 = 1.5;
 /// Share of repeated frames that is worth mentioning.
 const NOTICEABLE: f64 = 0.05;
+/// The test scene is faster than most games. Whether more than 60 fps are worth it also depends on those that
+/// only just reach the clip's frame rate, so they are tried in one that runs this much faster than the clip.
+/// (On some PCs Windows hands over only every second frame of a game: 110 per second of one at 220 fps, but
+/// 62 of one at 122 fps, whatever the settings and however busy the graphics card.)
+const ORDINARY_GAME: f64 = 1.1;
+/// There, twice the frame rate has to bring this many times the new frames: at least half of what it promises.
+const WORTH_TWICE: f64 = 1.5;
 
 pub fn search(bench: &mut dyn Bench, pc: &Machine, start: &Config, answers: &Answers) -> Result<Outcome, Stop> {
     let base = bench.baseline()?;
@@ -741,7 +751,12 @@ impl Search<'_> {
     fn find_picture(&mut self, encoders: &mut Vec<VideoEncoderKind>) -> Result<Option<Choice>, Stop> {
         // How much the last failure was over the limit, and at how many pixels.
         let mut failed: Option<(f64, f64)> = None;
+        // More than 60 fps bring too few new frames, which no smaller picture changes.
+        let mut too_fast = false;
         for picture in 0..self.pictures.len() {
+            if too_fast && self.pictures[picture].fps > 60 {
+                continue;
+            }
             let pixels = self.pictures[picture].pixels();
             // The lightest effort takes a little more than half the work of the normal one.
             let hopeless = failed.is_some_and(|(load, at)| load * pixels / at > 1.8);
@@ -753,6 +768,10 @@ impl Search<'_> {
                 let c = Choice { encoder, picture, effort: efforts(&self.caps(encoder)).1 };
                 let j = self.try_out(c)?;
                 if j.ok() {
+                    if !self.worth_its_fps(picture, encoder)? {
+                        too_fast = true;
+                        break;
+                    }
                     self.explain_picture(picture);
                     return Ok(Some(c));
                 }
@@ -768,17 +787,75 @@ impl Search<'_> {
                     break; // the game suffers from the capture itself; another encoder won't change that
                 }
             }
+            if too_fast {
+                continue;
+            }
             let Some((c, j)) = best else { continue };
             if j.load < 2.5 {
                 let light = Choice { effort: 0, ..c };
                 if self.try_out(light)?.ok() {
+                    if !self.worth_its_fps(picture, c.encoder)? {
+                        too_fast = true;
+                        continue;
+                    }
                     self.explain_picture(picture);
                     return Ok(Some(light));
+                }
+                let fps = self.pictures[picture].fps;
+                let light = self.tried.last().filter(|t| t.choice == light && t.measured.failed.is_none());
+                if let Some(t) = light.filter(|t| fps > 60 && t.measured.repeated > self.yard.repeats) {
+                    too_fast = true;
+                    let new = fps as f64 * (1.0 - t.measured.repeated);
+                    self.reasons.push(format!(
+                        "Not {fps} fps: even with the lightest settings, only about {new:.0} of {fps} frames per second were new ones, although the test scene ran at {:.0} fps. Windows doesn't hand over every frame of the game.",
+                        t.measured.game_fps
+                    ));
                 }
             }
             failed = Some((j.load, pixels));
         }
         Ok(None)
+    }
+
+    /// More than 60 fps cost bits and work. Does an ordinary game get more new frames for it, or just more
+    /// repeats? Both frame rates are tried in one, with the lightest options, so that nothing else counts.
+    fn worth_its_fps(&mut self, picture: usize, encoder: VideoEncoderKind) -> Result<bool, Stop> {
+        let fps = self.pictures[picture].fps;
+        let wish = fps as f64 * ORDINARY_GAME;
+        // The test scene itself is hardly faster than that? Then it has shown it already.
+        if fps <= 60 || self.yard.base.game_fps < wish * 1.2 {
+            return Ok(true);
+        }
+        let fast = self.config(Choice { encoder, picture, effort: 0 });
+        let slow = Config { fps: 60, ..fast.clone() };
+        self.bench.slow_down(wish)?;
+        let mut new = [0.0; 2];
+        let mut game = 0.0;
+        let mut failed = false;
+        for (new, cfg) in new.iter_mut().zip([&fast, &slow]) {
+            let what = format!("A slower game, recorded at {} fps", cfg.fps);
+            let m = self.bench.record(cfg, &what, false, &|_| false)?;
+            *new = cfg.fps as f64 * (1.0 - m.repeated - m.lost).max(0.0);
+            game = m.game_fps;
+            failed |= m.failed.is_some();
+            let result = m.failed.clone().unwrap_or_else(|| format!("game {:.0} fps, {new:.0} new frames per second in the clip", m.game_fps));
+            self.steps.push(Step { what, result, ok: m.failed.is_none() });
+        }
+        self.bench.speed_up()?;
+        self.since_base = BASE_EVERY;
+        if failed {
+            return Ok(true); // nothing learned
+        }
+        let [many, few] = new;
+        let worth = many >= few * WORTH_TWICE;
+        let found = format!("in a game at {game:.0} fps, a {fps} fps clip got {many:.0} new frames per second and a 60 fps clip {few:.0}");
+        let clips = self.answers.priority == Priority::Clips;
+        self.reasons.push(match (worth, clips) {
+            (true, _) => format!("{fps} fps are worth it: {found}."),
+            (false, true) => format!("{fps} fps because you want the best clips, but only very fast games gain from it: {found}."),
+            (false, false) => format!("Not {fps} fps: {found}. The rest would be repeats, which make a clip larger but not smoother. Only very fast games gain from {fps} fps; if you play those, choose \u{201c}Best clips\u{201d}."),
+        });
+        Ok(worth || clips)
     }
 
     fn explain_picture(&mut self, picture: usize) {
@@ -795,19 +872,15 @@ impl Search<'_> {
         }
         if repeated >= NOTICEABLE {
             let new = fps as f64 * (1.0 - repeated);
-            let mut text = format!("Not every frame is a new one: about {new:.0} of {fps} per second are, because Windows delivers fewer while the graphics card is full.");
-            if fps > 60 {
-                text += " In games that run slower than the test, it is fewer. For those, 60 fps is the better choice.";
-            }
-            self.reasons.push(text);
+            self.reasons.push(format!("Not every frame is a new one: about {new:.0} of {fps} per second are, because Windows doesn't hand over every frame of the game."));
         }
         if picture == 0 {
             return;
         }
-        let why = self.tried.iter().rev().find(|t| t.choice.picture < picture && t.measured.failed.is_none()).map(|t| (self.pictures[t.choice.picture].name(), t.judged.why.clone()));
+        let why = self.tried.iter().rev().find(|t| t.choice.picture < picture && t.measured.failed.is_none() && !t.judged.ok()).map(|t| (self.pictures[t.choice.picture].name(), t.judged.why.clone()));
         self.reasons.push(match why {
             Some((more, why)) => format!("{name}: with {more}, {why}."),
-            None => format!("{name} is the best picture that worked."),
+            None => format!("{name}: the best picture with that frame rate, and your PC has room for it."),
         });
     }
 
@@ -1082,13 +1155,17 @@ mod tests {
         drift: f64,
         /// Share of repeated frames with adaptive quantization, unless the GPU priority is High.
         aq_repeats: f64,
+        /// Share of the game's frames that Windows hands over.
+        delivers: f64,
+        /// The game's speed after `slow_down`.
+        slowed: Option<f64>,
         high_helps: bool,
         cancel_after: u32,
     }
 
     impl Default for Fake {
         fn default() -> Self {
-            Fake { game_fps: 160.0, capture: 1.0, encoder: 1500.0, drag: 4.0, broken: None, mbps: 25.0, jitter: 0.0, runs: Cell::new(0), recorded: Vec::new(), cancel_after: 1000, overshoot: 1.0, repeats: 0.0, blips: Cell::new(0), drift: 0.0, aq_repeats: 0.0, high_helps: false }
+            Fake { game_fps: 160.0, capture: 1.0, encoder: 1500.0, drag: 4.0, broken: None, mbps: 25.0, jitter: 0.0, runs: Cell::new(0), recorded: Vec::new(), cancel_after: 1000, overshoot: 1.0, repeats: 0.0, blips: Cell::new(0), drift: 0.0, aq_repeats: 0.0, delivers: 1.0, slowed: None, high_helps: false }
         }
     }
 
@@ -1107,6 +1184,16 @@ mod tests {
     const NATIVE: (u32, u32) = (2560, 1440);
 
     impl Bench for Fake {
+        fn slow_down(&mut self, fps: f64) -> Result<(), Stop> {
+            self.slowed = Some(fps);
+            Ok(())
+        }
+
+        fn speed_up(&mut self) -> Result<(), Stop> {
+            self.slowed = None;
+            Ok(())
+        }
+
         fn baseline(&mut self) -> Result<Measured, Stop> {
             Ok(self.game(0.0))
         }
@@ -1146,6 +1233,10 @@ mod tests {
             if s.adaptive_quantization && !(self.high_helps && cfg.gpu_priority == GpuPriority::High) {
                 m.repeated += self.aq_repeats;
             }
+            if let Some(fps) = self.slowed {
+                m.game_fps = fps;
+            }
+            m.repeated += (1.0 - m.game_fps * self.delivers / cfg.fps as f64).max(0.0);
             if long && self.blips.get() > 0 {
                 self.blips.set(self.blips.get() - 1);
                 m.repeated = 0.3;
@@ -1179,7 +1270,7 @@ mod tests {
         };
         let text = o.steps.iter().map(|s| format!("{} {}: {}\n", s.ok, s.what, s.result)).collect::<String>();
         eprintln!("--\n{text}{:#?} {:?}", o.reasons, o.caution);
-        assert!(fake.recorded.len() <= 16, "that takes too long: {}", fake.recorded.len());
+        assert!(fake.recorded.len() <= 18, "that takes too long: {}", fake.recorded.len());
         o
     }
 
@@ -1191,7 +1282,7 @@ mod tests {
         assert_eq!((c.fps, c.resolution, c.video_encoder), (120, Resolution::Native, Enc::NvencH264));
         assert_eq!((c.preset.as_str(), c.lookahead), ("p7", true));
         assert!(c.target_quality < 20 && o.caution.is_none());
-        assert!(fake.recorded.len() <= 7, "{}", fake.recorded.len());
+        assert!(fake.recorded.len() <= 9, "{}", fake.recorded.len());
     }
 
     #[test]
@@ -1304,6 +1395,21 @@ mod tests {
     }
 
     #[test]
+    fn more_than_60_fps_have_to_bring_new_frames() {
+        let go = |delivers, priority| run(&mut Fake { encoder: 1e6, game_fps: 230.0, delivers, ..Fake::default() }, &nvidia(), &Answers { priority, ..Answers::default() });
+        for priority in [Priority::Games, Priority::Balanced] {
+            let o = go(1.0, priority);
+            assert!(o.config.fps == 120 && o.reasons.iter().any(|r| r.contains("120 fps are worth it")), "{:?}", o.reasons);
+            let o = go(0.5, priority);
+            assert_eq!((o.config.fps, o.config.resolution, o.config.preset.as_str()), (60, Resolution::Native, "p7"));
+            assert!(o.reasons.iter().any(|r| r.contains("a 120 fps clip got 66 new frames per second and a 60 fps clip 60")), "{:?}", o.reasons);
+            assert!(!o.steps.iter().any(|s| s.what.contains("1080p") && s.what.contains("120")), "a smaller picture doesn't help");
+        }
+        assert_eq!(go(0.5, Priority::Clips).config.fps, 120);
+        assert_eq!(go(0.4, Priority::Clips).config.fps, 60);
+    }
+
+    #[test]
     fn a_pc_that_slows_down_gets_the_same_result() {
         let config = |drift| run(&mut Fake { drift, encoder: 1e6, ..Fake::default() }, &nvidia(), &Answers { priority: Priority::Games, ..Answers::default() }).config;
         assert_eq!(config(0.0), config(0.8));
@@ -1411,6 +1517,12 @@ mod tests {
         /// Slower once it has run for a while.
         struct Tiring(Fake);
         impl Bench for Tiring {
+            fn slow_down(&mut self, fps: f64) -> Result<(), Stop> {
+                self.0.slow_down(fps)
+            }
+            fn speed_up(&mut self) -> Result<(), Stop> {
+                self.0.speed_up()
+            }
             fn baseline(&mut self) -> Result<Measured, Stop> {
                 self.0.baseline()
             }

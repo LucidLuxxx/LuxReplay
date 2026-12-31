@@ -101,7 +101,10 @@ busy the graphics card's encoder and the processor are. What costs most is decid
 
 1. The game alone, and the smallest possible recording. Capturing the screen costs a little whatever the settings, and that part
    isn't held against better ones.
-2. Frame rate and resolution, from the best your monitor can show downwards until your PC has headroom.
+2. Frame rate and resolution, from the best your monitor can show downwards until your PC has headroom. Before 120 fps
+   are chosen, the game is slowed down to about 130 fps and recorded at 120 and at 60 fps. On some PCs Windows hands over only
+   every second frame of a game, and then a 120 fps clip is mostly repeats. So 120 fps have to bring at least 1.5 times the
+   new frames that 60 fps do, unless you answered **Best clips**.
 3. The encoder's preset, multipass, adaptive quantization, B-frames, look-ahead and tuning, in combination: the best looking one
    that works. What clearly fails rules out everything heavier, so about eight tries are enough. Which of two working combinations
    looks better follows from rules of thumb; the test doesn't measure picture quality.

@@ -112,7 +112,7 @@ impl OptimizePage {
                 ui.selectable_value(&mut a.priority, Priority::Balanced, "Balanced");
                 ui.selectable_value(&mut a.priority, Priority::Clips, "Best clips");
             });
-            row(ui, "Frame rate", "The highest one to try, as far as your monitor and PC can do it.", |ui| {
+            row(ui, "Frame rate", "The highest one to try, as far as your monitor and PC can do it. 120 fps are only\nchosen if ordinary games gain from it too, or if you want the best clips.", |ui| {
                 ui.selectable_value(&mut a.max_fps, 120, "Up to 120 fps");
                 ui.selectable_value(&mut a.max_fps, 60, "60 fps is enough");
             });

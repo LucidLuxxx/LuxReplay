@@ -37,6 +37,10 @@ const HLSL: &str = include_str!("scene.hlsl");
 pub enum Order {
     /// Make the scene heavy enough to run at about this many fps. Answer: `Calibrated`.
     Calibrate(f64),
+    /// Become slower, down to so many fps, until `Back`. Answer: `Calibrated`.
+    Slower(f64),
+    /// As fast as before `Slower`.
+    Back,
     /// Show this text.
     Text(String),
     /// Play from the beginning and start timing.
@@ -71,6 +75,8 @@ impl Order {
     pub fn line(&self) -> String {
         match self {
             Order::Calibrate(fps) => format!("calibrate {fps}"),
+            Order::Slower(fps) => format!("slower {fps}"),
+            Order::Back => "back".into(),
             Order::Text(t) => format!("text {}", t.replace('\n', "\\n")),
             Order::Start => "start".into(),
             Order::Read => "read".into(),
@@ -81,6 +87,8 @@ impl Order {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         Some(match word {
             "calibrate" => Order::Calibrate(rest.parse().ok()?),
+            "slower" => Order::Slower(rest.parse().ok()?),
+            "back" => Order::Back,
             "text" => Order::Text(rest.replace("\\n", "\n")),
             "start" => Order::Start,
             "read" => Order::Read,
@@ -681,6 +689,8 @@ fn capped(time: Duration, blocked: Duration, shown: u32) -> Option<f64> {
 fn play(monitor: u32, orders: Receiver<Order>) -> Result<()> {
     let mut stage = Stage::new(monitor)?;
     answer(Answer::Ready);
+    // The work of the graphics card and, in ms, the processor.
+    let (mut normal, mut slowed) = ((0, 0.0), false);
     loop {
         while let Ok(order) = orders.try_recv() {
             match order {
@@ -689,11 +699,24 @@ fn play(monitor: u32, orders: Receiver<Order>) -> Result<()> {
                 Order::Read => answer(Answer::Timing(stage.timing())),
                 Order::Calibrate(fps) => {
                     stage.now.load = 0;
-                    stage.workers.set_ms(1000.0 / fps * 0.45);
+                    let ms = 1000.0 / fps * 0.45;
+                    stage.workers.set_ms(ms);
                     let Some(cap) = stage.find_cap()? else { return cancelled() };
                     let Some(fps) = stage.calibrate(fps)? else { return cancelled() };
+                    normal = (stage.now.load, ms);
                     answer(Answer::Calibrated { fps, cap });
                 }
+                Order::Slower(fps) => {
+                    slowed = true;
+                    stage.workers.set_ms(1000.0 / fps * 0.45);
+                    let Some(fps) = stage.calibrate(fps)? else { return cancelled() };
+                    answer(Answer::Calibrated { fps, cap: None });
+                }
+                Order::Back if slowed => {
+                    (stage.now.load, slowed) = (normal.0, false);
+                    stage.workers.set_ms(normal.1);
+                }
+                Order::Back => {}
             }
         }
         if !stage.frame()? {
@@ -713,7 +736,7 @@ mod tests {
 
     #[test]
     fn orders_and_answers_survive_the_trip() {
-        for o in [Order::Calibrate(144.5), Order::Text("two\nlines, 60 fps".into()), Order::Start, Order::Read] {
+        for o in [Order::Calibrate(144.5), Order::Slower(132.0), Order::Back, Order::Text("two\nlines, 60 fps".into()), Order::Start, Order::Read] {
             assert_eq!(Order::parse(&o.line()), Some(o));
         }
         let t = Timing { fps: 99.5, low: 60.25, stutters: 3, shown: 60.0, disturbed: true };
