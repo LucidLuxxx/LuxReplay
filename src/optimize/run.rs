@@ -251,7 +251,7 @@ struct Real {
 impl Real {
     fn show(&mut self, what: &str) {
         self.step += 1;
-        let text = format!("Step {} of 8 to 18: {what}", self.step);
+        let text = format!("Step {} of 9 to 19: {what}", self.step);
         self.scene.show(&text);
         crate::log!("step {}: {}", self.step, what);
     }

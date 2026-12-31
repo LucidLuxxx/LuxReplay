@@ -17,6 +17,8 @@
 //!   7. The quality level. It decides the file size and costs the PC next to nothing, so it is worked
 //!      out from the bitrates measured on the way, and from the size limit and memory.
 //!   8. The result once more, for longer. If it doesn't hold, one step down and again.
+//!   9. The result in a slower game. This only goes into the report: what gets lost there is mostly up to
+//!      Windows, but the user should know.
 //!
 //! The game alone is measured again before every recording. A graphics card that warms up slows down by
 //! more than two settings differ, and would make whatever comes later look worse.
@@ -460,6 +462,8 @@ const NOTICEABLE: f64 = 0.05;
 const ORDINARY_GAME: f64 = 1.1;
 /// There, twice the frame rate has to bring this many times the new frames: at least half of what it promises.
 const WORTH_TWICE: f64 = 1.5;
+/// The speed of the slower game the result is tried in, whatever the frame rate of the clip.
+const SLOWER_GAME: f64 = 120.0 * ORDINARY_GAME;
 
 pub fn search(bench: &mut dyn Bench, pc: &Machine, start: &Config, answers: &Answers) -> Result<Outcome, Stop> {
     let base = bench.baseline()?;
@@ -505,6 +509,7 @@ impl Search<'_> {
         }
         self.choose_quality(choice);
         let (choice, last) = self.confirm(choice)?;
+        self.try_slower_game(choice)?;
         self.finish(choice, last, before)
     }
 
@@ -1058,6 +1063,39 @@ impl Search<'_> {
         Ok((best.choice, best))
     }
 
+    /// How smooth are clips of a slower game with the final settings? Windows hands over fewer of its frames.
+    fn try_slower_game(&mut self, c: Choice) -> Result<(), Stop> {
+        // The test scene itself is hardly faster than that? Then it has shown it already.
+        if self.yard.base.game_fps < SLOWER_GAME * 1.2 {
+            return Ok(());
+        }
+        let cfg = self.config(c);
+        self.bench.slow_down(SLOWER_GAME)?;
+        let m = self.bench.record(&cfg, "The result in a slower game", false, &|_| false)?;
+        self.bench.speed_up()?;
+        self.since_base = BASE_EVERY;
+        let what = format!("The result in a slower game: {}, {}, {}", self.pictures[c.picture].name(), c.encoder.label(), effort_name(&cfg.encoder_settings()));
+        if let Some(e) = &m.failed {
+            self.reasons.push(format!("In a slower game the final settings did not work: {e}"));
+            self.steps.push(Step { what, result: format!("Did not work: {e}"), ok: false });
+            return Ok(());
+        }
+        let (game, fps) = (m.game_fps, cfg.fps);
+        let bad = m.lost + m.repeated;
+        self.steps.push(Step {
+            what,
+            result: format!("game {game:.0} fps, {:.1}% of the clip's frames lost, {:.1}% repeated", m.lost * 100.0, m.repeated * 100.0),
+            ok: true,
+        });
+        self.reasons.push(if bad < 0.01 {
+            format!("Clips stay smooth in a slower game too: at {game:.0} fps, less than 1% of the clip's frames were lost or repeated.")
+        } else {
+            let slight = if bad < NOTICEABLE { "hardly noticeable" } else { "which may show as slight stutter" };
+            format!("In a slower game at {game:.0} fps, about {:.0} of the clip's {fps} frames per second were lost or repeated, {slight}.", (bad * fps as f64).max(1.0))
+        });
+        Ok(())
+    }
+
     /// The factor that brings the saved clip below the user's limit, if it is above it.
     fn too_large(&self, t: &Option<Tried>) -> Option<f64> {
         let (limit, clip) = (self.answers.size_limit?, t.as_ref()?.measured.clip.as_ref()?);
@@ -1270,7 +1308,7 @@ mod tests {
         };
         let text = o.steps.iter().map(|s| format!("{} {}: {}\n", s.ok, s.what, s.result)).collect::<String>();
         eprintln!("--\n{text}{:#?} {:?}", o.reasons, o.caution);
-        assert!(fake.recorded.len() <= 18, "that takes too long: {}", fake.recorded.len());
+        assert!(fake.recorded.len() <= 19, "that takes too long: {}", fake.recorded.len());
         o
     }
 
@@ -1282,7 +1320,7 @@ mod tests {
         assert_eq!((c.fps, c.resolution, c.video_encoder), (120, Resolution::Native, Enc::NvencH264));
         assert_eq!((c.preset.as_str(), c.lookahead), ("p7", true));
         assert!(c.target_quality < 20 && o.caution.is_none());
-        assert!(fake.recorded.len() <= 9, "{}", fake.recorded.len());
+        assert!(fake.recorded.len() <= 10, "{}", fake.recorded.len());
     }
 
     #[test]
@@ -1407,6 +1445,26 @@ mod tests {
         }
         assert_eq!(go(0.5, Priority::Clips).config.fps, 120);
         assert_eq!(go(0.4, Priority::Clips).config.fps, 60);
+    }
+
+    #[test]
+    fn the_result_is_always_tried_in_a_slower_game() {
+        let go = |fake: &mut Fake, max_fps| run(fake, &nvidia(), &Answers { max_fps, ..Answers::default() });
+        let slower = |o: &Outcome| o.steps.iter().filter(|s| s.what.starts_with("The result in a slower game")).count();
+        // also when 120 fps were never an option
+        for max_fps in [60, 120] {
+            let mut fake = Fake { encoder: 1e6, game_fps: 230.0, ..Fake::default() };
+            let o = go(&mut fake, max_fps);
+            assert_eq!((slower(&o), fake.recorded.last()), (1, Some(&o.config)));
+            assert!(fake.slowed.is_none(), "the game is as fast as before");
+            assert!(o.reasons.iter().any(|r| r.contains("stay smooth in a slower game")), "{:?}", o.reasons);
+        }
+        // 132 fps * 0.42 = 55 new frames; the result stays the same
+        let o = go(&mut Fake { encoder: 1e6, game_fps: 230.0, delivers: 0.42, ..Fake::default() }, 60);
+        assert!(o.reasons.iter().any(|r| r.contains("about 5 of the clip's 60 frames per second")), "{:?}", o.reasons);
+        assert_eq!((o.config.fps, o.config.preset.as_str()), (60, "p7"));
+        // a scene that is that slow itself has shown it already
+        assert_eq!(slower(&go(&mut Fake { game_fps: 130.0, ..Fake::default() }, 60)), 0);
     }
 
     #[test]
