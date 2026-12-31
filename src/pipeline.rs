@@ -612,6 +612,46 @@ fn encode_loop(
 mod tests {
     use super::*;
 
+    /// Repeated frames per second when a game at `game` fps is recorded, for each second. Windows' timestamps
+    /// are those of a monitor with `hz`.
+    fn repeats(game: f64, hz: f64, fps: u32) -> Vec<u32> {
+        use crate::pacer::{FrameClock, Limiter};
+        const SECONDS: usize = 30;
+        let (mut clock, mut limiter, mut pacer) = (FrameClock::new(fps), Limiter::new(fps), Pacer::new(fps));
+        let (mut pending, mut previous, mut out) = (VecDeque::new(), None, vec![0; SECONDS + 1]);
+        let hns = HNS as f64;
+        for n in 0..(SECONDS as f64 * game) as i64 {
+            let now = 5 * HNS + (n as f64 * hns / game) as i64;
+            let stamp = ((now as f64 * hz / hns).ceil() * hns / hz) as i64;
+            let pts = clock.time(stamp, now);
+            if limiter.accept(pts) {
+                pacer.on_frame(pts);
+                pending.push_back(pts);
+            }
+            while let Some(tick) = pacer.peek(now) {
+                match closest_frame(previous, pending.iter().copied(), tick).unwrap() {
+                    FrameChoice::Previous => {
+                        out[((now - 5 * HNS) / HNS) as usize] += 1;
+                        pending.retain(|&p| p > previous.unwrap());
+                    }
+                    FrameChoice::Pending(i) => previous = pending.drain(..=i).last(),
+                }
+                pacer.advance();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn timestamps_of_a_slower_monitor_do_not_repeat_frames() {
+        // Apex Legends at 300 fps next to a 75 Hz monitor: every fourth frame was a repeat, for seconds at a time
+        for (game, hz) in [(299.9, 74.97), (299.9, 60.0), (240.0, 75.0), (144.0, 60.0), (299.9, 360.0), (237.0, 240.0)] {
+            let r = repeats(game, hz, 60);
+            // (the first second is for noticing it)
+            assert!(r[1..].iter().all(|&n| n == 0), "{game} fps, {hz} Hz: {r:?}");
+        }
+    }
+
     #[test]
     fn selects_the_nearest_capture_including_late_arrivals_at_common_rates() {
         for fps in [30, 60, 120] {

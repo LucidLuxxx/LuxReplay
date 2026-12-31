@@ -79,9 +79,100 @@ impl Pacer {
     }
 }
 
+/// When a captured frame was shown. Windows' own timestamp is the time of a monitor refresh, and not always
+/// of the monitor that is recorded: in a full-screen game it can be that of a slower second monitor. Several
+/// frames then share a timestamp, and picking the best one for each tick by it repeats some and drops others.
+pub struct FrameClock {
+    /// Times further apart than this matter.
+    tolerance: i64,
+    /// The latest timestamp, and when the first frame with it arrived.
+    stamp: (i64, i64),
+    coarse_until: i64,
+    last: i64,
+}
+
+impl FrameClock {
+    /// How long arrival times are used after timestamps were last seen to be too coarse.
+    const COARSE: i64 = 10 * HNS;
+
+    pub fn new(fps: u32) -> Self {
+        FrameClock { tolerance: HNS / fps.max(1) as i64 / 4, stamp: (i64::MIN, 0), coarse_until: i64::MIN, last: i64::MIN }
+    }
+
+    /// `stamp` is Windows' timestamp of the frame, `now` the time it arrived. Every frame gets a later time
+    /// than the one before.
+    pub fn time(&mut self, stamp: i64, now: i64) -> i64 {
+        if stamp != self.stamp.0 {
+            self.stamp = (stamp, now);
+        } else if now - self.stamp.1 > self.tolerance {
+            self.coarse_until = now + Self::COARSE;
+        }
+        // Timestamps are steadier than arrival times, so they are preferred.
+        let time = if now < self.coarse_until { now } else { stamp };
+        self.last = time.max(self.last.saturating_add(1));
+        self.last
+    }
+}
+
+/// Lets as many frames through as the clip needs, on the same grid as `Pacer`, so that a 144 Hz monitor
+/// yields an even 60 fps.
+pub struct Limiter {
+    fps: i64,
+    base: Option<i64>,
+    k: i64,
+}
+
+impl Limiter {
+    pub fn new(fps: u32) -> Self {
+        Limiter { fps: fps.max(1) as i64, base: None, k: 0 }
+    }
+
+    pub fn accept(&mut self, pts: i64) -> bool {
+        let base = *self.base.get_or_insert(pts);
+        let due = |k: i64| base + (k as i128 * HNS as i128).div_euclid(self.fps as i128) as i64;
+        if pts + HNS / self.fps / 8 < due(self.k) {
+            return false;
+        }
+        self.k += 1;
+        if pts >= due(self.k) {
+            self.k = ((pts - base) as i128 * self.fps as i128).div_euclid(HNS as i128) as i64 + 1;
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn good_timestamps_are_used_as_they_are() {
+        // 360 Hz refreshes, announced 3 ms ahead; now and then two frames share one
+        let mut c = FrameClock::new(60);
+        let mut last = 0;
+        for n in 1..5000i64 {
+            let now = n * 33_333;
+            let stamp = (now / 27_778 + 1) * 27_778;
+            let t = c.time(stamp, now);
+            assert!(t > last && t - stamp <= 1, "{t} instead of {stamp}");
+            last = t;
+        }
+    }
+
+    #[test]
+    fn the_limiter_stays_on_the_grid_of_the_pacer() {
+        for fps in [30, 60, 120] {
+            let (mut l, mut p) = (Limiter::new(fps), Pacer::new(fps));
+            p.on_frame(77);
+            for k in 0..fps as i64 * 7200 {
+                assert!(k == 0 || !l.accept(p.time_of(k) - HNS / fps as i64 / 6), "{fps} fps, frame {k}: too early");
+                assert!(l.accept(p.time_of(k)), "{fps} fps, frame {k}");
+            }
+        }
+        // frames that are missing don't make the next ones come faster
+        let mut l = Limiter::new(60);
+        assert!(l.accept(0) && l.accept(1_000_000) && !l.accept(1_100_000) && l.accept(1_166_667));
+    }
 
     /// Run the pacer against a clock that moves in 1 ms steps; frames arrive per `arrivals`.
     fn simulate(fps: u32, secs: i64, arrivals: impl Fn(i64) -> bool) -> (Vec<i64>, Pacer) {

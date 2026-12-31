@@ -3,7 +3,7 @@
 //! hardware encoder without ever touching system RAM.
 
 use crate::hdr::{ToneParams, HLSL};
-use crate::ring::HNS;
+use crate::pacer::{FrameClock, Limiter};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
@@ -83,7 +83,8 @@ impl<T> SendCom<T> {
 struct CbState {
     conv: Converter,
     tm: Option<Tonemap>,
-    next_due: i64,
+    clock: FrameClock,
+    limiter: Limiter,
     last_size: windows::Graphics::SizeInt32,
 }
 
@@ -758,11 +759,10 @@ impl Capture {
             size,
         )?;
 
-        let interval = HNS / fps.max(1) as i64;
         let nv12_cb = nv12;
         let dev_cb = SendCom(winrt_dev.clone());
         let gpu_cb = SendCom(src.gpu.clone());
-        let state = SendCom(std::sync::Mutex::new(CbState { conv, tm, next_due: 0, last_size: size }));
+        let state = SendCom(std::sync::Mutex::new(CbState { conv, tm, clock: FrameClock::new(fps), limiter: Limiter::new(fps), last_size: size }));
         let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |sender, _| {
             let Some(pool) = sender.as_ref() else { return Ok(()) };
             // This runs on a thread-pool thread; make sure a CPU-hungry game can't starve it.
@@ -771,22 +771,15 @@ impl Capture {
             }
             let frame = pool.TryGetNextFrame()?;
             stats.arrived.fetch_add(1, Ordering::Relaxed);
-            let pts = frame.SystemRelativeTime()?.duration;
+            let stamp = frame.SystemRelativeTime()?.duration;
+            let arrived = crate::audio::now_hns();
             let mut guard = state.get().lock().unwrap();
             let st = &mut *guard;
 
-            // Frame-rate limiter: accept on a fixed grid so a 144 Hz monitor yields an even 60 fps.
-            if st.next_due == 0 {
-                st.next_due = pts;
-            }
-            if pts + interval / 8 < st.next_due {
+            let pts = st.clock.time(stamp, arrived);
+            if !st.limiter.accept(pts) {
                 let _ = frame.Close();
                 return Ok(());
-            }
-            st.next_due += interval;
-            if pts >= st.next_due {
-                let missed = (pts - st.next_due) / interval + 1;
-                st.next_due += missed * interval;
             }
             let Some(slot) = nv12_cb.acquire() else {
                 stats.dropped_busy.fetch_add(1, Ordering::Relaxed);
