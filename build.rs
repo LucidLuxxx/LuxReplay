@@ -1,4 +1,4 @@
-// Compiles the FFmpeg shim, links the FFmpeg DLLs (delay-loaded) and puts them next to the exe,
+// Compiles the FFmpeg shim, links the FFmpeg DLLs (delay-loaded) and puts them next to the exe with the licences,
 // and embeds assets/icon.ico (and version info). Runs only when building for Windows.
 use std::path::{Path, PathBuf};
 
@@ -7,6 +7,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/ff/shim.c");
     println!("cargo:rerun-if-changed=third_party/ffmpeg/VERSION.txt");
+    println!("cargo:rerun-if-changed=third_party/ffmpeg/LICENSE.txt");
+    println!("cargo:rerun-if-changed=LICENSE");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -63,6 +65,10 @@ fn ffmpeg() {
         if !same {
             std::fs::copy(&from, &to).unwrap_or_else(|e| panic!("could not copy {dll} to {}: {e}", dir.display()));
         }
+    }
+    // Every download has to include these.
+    for (from, name) in [(root.join("../../LICENSE"), "LICENSE.txt"), (root.join("LICENSE.txt"), "FFmpeg-LICENSE.txt")] {
+        std::fs::copy(&from, dir.join(name)).unwrap_or_else(|e| panic!("could not copy {} to {}: {e}", from.display(), dir.display()));
     }
 }
 

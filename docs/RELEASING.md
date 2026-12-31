@@ -3,8 +3,8 @@
 1. **Bump the version** in `Cargo.toml` (`version = "x.y.z"`) and add an entry to `CHANGELOG.md`.
    The version is shown in the Settings window and in the exe's Properties > Details.
 2. **Test:** `cargo test`
-3. **Build:** `cargo build --release`. Both downloads need `LuxReplay.exe` and the four FFmpeg DLLs from `target\release`,
-   `LICENSE` as `LICENSE.txt`, and `third_party\ffmpeg\LICENSE.txt` as `FFmpeg-LICENSE.txt`:
+3. **Build:** `cargo build --release`. Both downloads need these seven files from `target\release`: `LuxReplay.exe`,
+   the four FFmpeg DLLs, `LICENSE.txt` and `FFmpeg-LICENSE.txt`:
    - `LuxReplay-Setup-x.y.z.exe`: the installer, made with the [Inno Setup](https://jrsoftware.org/isdl.php) app
    - `LuxReplay-Portable-x.y.z.zip`: the same files zipped
 4. **Try both:** run the portable exe, save a clip and check it has picture and sound (VLC is the most

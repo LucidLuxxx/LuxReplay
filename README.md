@@ -268,8 +268,8 @@ The FFmpeg libraries are not in the repository. Download
 | everything in `bin\` (only for the tests) | `tools\` |
 | `LICENSE` | `LICENSE.txt` |
 
-Also create `third_party\ffmpeg\VERSION.txt` with the text `9.1`. Then run `cargo build --release`, which leaves the exe and
-its DLLs in `target\release`. Run the tests with `cargo test`. The release build links the C runtime statically, so it runs on a clean
+Also create `third_party\ffmpeg\VERSION.txt` with the text `9.1`. Then run `cargo build --release`, which leaves the exe,
+its DLLs and the licences in `target\release`. Run the tests with `cargo test`. The release build links the C runtime statically, so it runs on a clean
 Windows install without the Visual C++ Redistributable.
 
 ### How it works
