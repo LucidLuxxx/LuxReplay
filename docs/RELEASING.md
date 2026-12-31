@@ -5,7 +5,8 @@
 2. **Test:** `cargo test`
 3. **Build:** `cargo build --release`. Both downloads need these seven files from `target\release`: `LuxReplay.exe`,
    the four FFmpeg DLLs, `LICENSE.txt` and `FFmpeg-LICENSE.txt`:
-   - `LuxReplay-Setup-x.y.z.exe`: the installer, made with the [Inno Setup](https://jrsoftware.org/isdl.php) app
+   - `LuxReplay-Setup-x.y.z.exe`: open `installer\LuxReplay.iss` in [Inno Setup](https://jrsoftware.org/isdl.php) 7 and?
+?     choose *Build > Compile*. It lands in `dist` and takes its version from the exe
    - `LuxReplay-Portable-x.y.z.zip`: the same files zipped
 4. **Try both:** run the portable exe, save a clip and check it has picture and sound (VLC is the most
    forgiving player). Then run the installer, check the Start menu entry and the uninstaller in
@@ -26,7 +27,7 @@
    **both** `LuxReplay-Setup-x.y.z.exe` and `LuxReplay-Portable-x.y.z.zip` into the assets box,
    give the release the title `LuxReplay vX.Y.Z`, and paste the notes below.
 
-Keep `AppId={{F59DA68E-D89A-43E0-8770-613E07B3DE57}` in the Inno Setup script the same in every release: it is how
+Keep `AppId={{F59DA68E-D89A-43E0-8770-613E07B3DE57}` in `installer\LuxReplay.iss` the same in every release: it is how
 Windows knows a new installer is an upgrade of the old one.
 
 ## Release notes template
