@@ -31,8 +31,6 @@ pub enum Topic {
     MicLevel,
     AudioEncoder,
     AudioBitrate,
-    CpuPriority,
-    GpuPriority,
 }
 
 /// A button: what it says and the settings after pressing it.
@@ -87,8 +85,6 @@ pub fn changed(old: &Config, new: &Config) -> Option<Topic> {
         (old.mic_boost_percent != new.mic_boost_percent, Topic::MicLevel),
         (old.audio_encoder != new.audio_encoder, Topic::AudioEncoder),
         (old.audio_bitrate_kbps != new.audio_bitrate_kbps, Topic::AudioBitrate),
-        (old.cpu_priority != new.cpu_priority, Topic::CpuPriority),
-        (old.gpu_priority != new.gpu_priority, Topic::GpuPriority),
     ];
     checks.into_iter().find(|c| c.0).map(|c| c.1)
 }
@@ -341,28 +337,6 @@ impl Advisor<'_> {
                 }
                 "Audio bitrate"
             }
-            Topic::CpuPriority => {
-                match cfg.cpu_priority {
-                    CpuPriority::Idle | CpuPriority::BelowNormal => self.say("Other programs go first now. If clips stutter while the processor is busy, go back to Normal."),
-                    CpuPriority::Normal => {}
-                    _ => self.say("Recording goes first now. If games stutter, go back to Normal."),
-                }
-                if !self.text.is_empty() {
-                    self.offer("Use Normal", |c| c.cpu_priority = CpuPriority::Normal);
-                }
-                "CPU priority"
-            }
-            Topic::GpuPriority => {
-                match cfg.gpu_priority {
-                    GpuPriority::Idle | GpuPriority::BelowNormal => self.say("The game goes first now. If clips stutter in demanding games, go back to Normal."),
-                    GpuPriority::Normal => {}
-                    _ => self.say("Recording goes first now, which keeps clips smooth but can cost the game some fps."),
-                }
-                if !self.text.is_empty() {
-                    self.offer("Use Normal", |c| c.gpu_priority = GpuPriority::Normal);
-                }
-                "GPU priority"
-            }
         }
     }
 
@@ -484,7 +458,7 @@ impl Advisor<'_> {
                 self.offer_encoder(encoder.h264_sibling());
             }
         }
-        self.say("The settings recommended for this encoder are filled in.");
+        self.say("LuxReplay's recommended default settings for this encoder are filled in.");
     }
 
     fn rate_control(&mut self) {
@@ -544,7 +518,7 @@ mod tests {
         Pc { native: (2560, 1440), ram_mb: 32_768, encoders: Enc::ALL.to_vec(), best_encoder: Enc::NvencH264 }
     }
 
-    const TOPICS: [Topic; 25] = [
+    const TOPICS: [Topic; 23] = [
         Topic::ReplayLength,
         Topic::Memory,
         Topic::Picture,
@@ -568,8 +542,6 @@ mod tests {
         Topic::MicLevel,
         Topic::AudioEncoder,
         Topic::AudioBitrate,
-        Topic::CpuPriority,
-        Topic::GpuPriority,
     ];
 
     #[test]

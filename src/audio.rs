@@ -1,6 +1,6 @@
 //! Game/desktop audio: WASAPI loopback capture of the default output device plus the microphone, mixed
 //! and encoded with the chosen FFmpeg audio encoder. Costs next to nothing (one small thread that
-//! wakes every few milliseconds).
+//! wakes 30 times a second).
 
 use crate::ffmpeg::AudioEnc;
 use crate::mixer::{Mixer, Src, RATE as MIX_RATE};
@@ -18,6 +18,9 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 const RATE: i64 = 48_000;
 const CHANNELS: u32 = 2;
 const BYTES_PER_FRAME: usize = 8; // 32-bit float stereo
+/// Windows keeps 200 ms of sound for us and what is older than 100 ms gets mixed, so there is no hurry, and
+/// every wake-up takes a processor away from the game for a moment.
+const WAKE_UP: Duration = Duration::from_millis(33);
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 
 pub fn spawn(shared: Arc<Shared>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
@@ -143,12 +146,16 @@ impl Source {
 }
 
 pub fn now_hns() -> i64 {
-    let (mut c, mut f) = (0i64, 0i64);
-    unsafe {
-        let _ = QueryPerformanceCounter(&mut c);
-        let _ = QueryPerformanceFrequency(&mut f);
-    }
-    (c as i128 * HNS as i128 / f.max(1) as i128) as i64
+    // Fixed while the PC runs.
+    static FREQUENCY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let f = *FREQUENCY.get_or_init(|| {
+        let mut f = 0i64;
+        let _ = unsafe { QueryPerformanceFrequency(&mut f) };
+        f.max(1)
+    });
+    let mut c = 0i64;
+    let _ = unsafe { QueryPerformanceCounter(&mut c) };
+    (c as i128 * HNS as i128 / f as i128) as i64
 }
 
 fn run_session(shared: &Shared, stop: &AtomicBool) -> Result<(), String> {
@@ -177,7 +184,7 @@ fn run_session(shared: &Shared, stop: &AtomicBool) -> Result<(), String> {
         let margin = MIX_RATE / 10;
 
         while !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(WAKE_UP);
 
             mixer.set_mic_gain(shared.mic_boost_percent.load(Ordering::Relaxed) as f32 / 100.0);
             desktop.drain(Src::Desktop, &mut mixer, base, &shared.desktop_peak).map_err(|e| e.to_string())?;

@@ -85,7 +85,8 @@ const FUNCTIONS: [(&str, &str); 3] = [
         "avcodec",
         "av_new_packet av_packet_alloc av_packet_free av_packet_rescale_ts av_packet_unref avcodec_alloc_context3 \
          avcodec_find_encoder_by_name avcodec_free_context avcodec_open2 avcodec_parameters_alloc avcodec_parameters_copy \
-         avcodec_parameters_free avcodec_parameters_from_context avcodec_receive_packet avcodec_send_frame",
+         avcodec_parameters_free avcodec_parameters_from_context avcodec_receive_packet avcodec_send_frame \
+         avcodec_find_decoder_by_name avcodec_parameters_to_context avcodec_receive_frame avcodec_send_packet",
     ),
     (
         "avformat",

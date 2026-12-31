@@ -126,6 +126,9 @@ impl VideoEncoder {
         for e in [VideoEncoderKind::NvencH264, VideoEncoderKind::AmfH264, VideoEncoderKind::QsvH264, VideoEncoderKind::X264] {
             if e != s.encoder {
                 attempts.push(EncoderSettings { keyint_sec: s.keyint_sec, ..EncoderSettings::defaults(e) });
+                if e.is_hardware() {
+                    attempts.push(EncoderSettings { keyint_sec: s.keyint_sec, ..EncoderSettings::defaults(e).safe_variant() });
+                }
             }
         }
         for a in &attempts {

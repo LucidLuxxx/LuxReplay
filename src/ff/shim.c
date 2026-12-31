@@ -392,6 +392,105 @@ int lux_aenc_step(LuxEnc *e) {
     return 1;
 }
 
+// ---- decoder (only for the optimizer, which compares clips with what was recorded) ---------------
+
+typedef struct LuxDec {
+    AVCodecContext *ctx;
+    AVFrame *frame;
+    AVPacket *pkt;
+    uint8_t *low; // the brightness of a 10-bit picture, brought down to 8 bits
+    size_t low_size;
+} LuxDec;
+
+void lux_dec_free(LuxDec *d) {
+    if (!d)
+        return;
+    avcodec_free_context(&d->ctx);
+    av_frame_free(&d->frame);
+    av_packet_free(&d->pkt);
+    av_free(d->low);
+    av_free(d);
+}
+
+// `codecs`: names to try, separated by spaces.
+LuxDec *lux_dec_open(const char *codecs, const AVCodecParameters *par) {
+    char name[64];
+    while (sscanf(codecs, "%63s", name) == 1) {
+        codecs += strlen(name);
+        while (*codecs == ' ')
+            codecs++;
+        const AVCodec *c = avcodec_find_decoder_by_name(name);
+        LuxDec *d = c ? av_mallocz(sizeof *d) : NULL;
+        if (!d)
+            continue;
+        d->ctx = avcodec_alloc_context3(c);
+        d->frame = av_frame_alloc();
+        d->pkt = av_packet_alloc();
+        if (d->ctx && d->frame && d->pkt && avcodec_parameters_to_context(d->ctx, par) >= 0) {
+            d->ctx->thread_count = 0;
+            if (avcodec_open2(d->ctx, c, NULL) >= 0)
+                return d;
+        }
+        lux_dec_free(d);
+    }
+    return NULL;
+}
+
+// size 0 = that was the last one. Take out all frames before the next call.
+int lux_dec_send(LuxDec *d, const uint8_t *data, int size, int64_t pts) {
+    if (!size)
+        return avcodec_send_packet(d->ctx, NULL);
+    int r = av_new_packet(d->pkt, size); // (decoders read a little beyond the end, so a copy with padding)
+    if (r < 0)
+        return r;
+    memcpy(d->pkt->data, data, size);
+    d->pkt->pts = d->pkt->dts = pts;
+    r = avcodec_send_packet(d->ctx, d->pkt);
+    av_packet_unref(d->pkt);
+    return r;
+}
+
+// The brightness of the next picture, 8 bits per pixel. 1 = valid until the next call, 0 = none ready.
+int lux_dec_receive(LuxDec *d, const uint8_t **y, int *pitch, int *w, int *h, int64_t *pts) {
+    av_frame_unref(d->frame);
+    int r = avcodec_receive_frame(d->ctx, d->frame);
+    if (r == AVERROR(EAGAIN) || r == AVERROR_EOF)
+        return 0;
+    if (r < 0)
+        return r;
+    const AVFrame *f = d->frame;
+    if (f->format == AV_PIX_FMT_YUV420P10LE || f->format == AV_PIX_FMT_P010LE) {
+        const int shift = f->format == AV_PIX_FMT_P010LE ? 8 : 2, half = 1 << (shift - 1);
+        const size_t size = (size_t)f->width * f->height;
+        if (size > d->low_size) {
+            av_free(d->low);
+            d->low = av_mallocz(size);
+            d->low_size = d->low ? size : 0;
+        }
+        if (!d->low)
+            return AVERROR(ENOMEM);
+        for (int i = 0; i < f->height; i++) {
+            const uint16_t *from = (const uint16_t *)(f->data[0] + (ptrdiff_t)i * f->linesize[0]);
+            uint8_t *to = d->low + (ptrdiff_t)i * f->width;
+            for (int x = 0; x < f->width; x++) {
+                int v = (from[x] + half) >> shift;
+                to[x] = v > 255 ? 255 : v;
+            }
+        }
+        *y = d->low;
+        *pitch = f->width;
+    } else if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P || f->format == AV_PIX_FMT_NV12) {
+        *y = f->data[0];
+        *pitch = f->linesize[0];
+    } else {
+        return AVERROR(ENOSYS);
+    }
+    *w = d->frame->width;
+    *h = d->frame->height;
+    *pts = d->frame->pts;
+    return 1;
+}
+
 int lux_enc_flush(LuxEnc *e) {
     return avcodec_send_frame(e->ctx, NULL);
 }

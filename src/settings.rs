@@ -3,10 +3,13 @@
 //! what works on this PC (see system.rs).
 
 use crate::advice::{self, Pc, Topic};
+use crate::analysis::{page::AnalysisPage, Change};
 use crate::app;
 use crate::capture::{monitor_entries, MonitorEntry};
 use crate::config::*;
 use crate::encopts::*;
+use crate::debug::link;
+use crate::gametest::page::GamePage;
 use crate::hotkey;
 use crate::optimize::page::OptimizePage;
 use crate::optimize::plan::merge;
@@ -15,17 +18,49 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use std::sync::mpsc::{channel, Receiver};
 
 const TITLE: &str = "LuxReplay - Settings";
-/// Argument, with --settings: begin on the Optimize page.
-pub const OPTIMIZE: &str = "optimize";
+
+/// Where to begin, as an argument next to --settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Start {
+    Optimize,
+    GameTest,
+    Analysis,
+}
+
+impl Start {
+    pub const ALL: [Start; 3] = [Start::Optimize, Start::GameTest, Start::Analysis];
+
+    pub fn arg(self) -> &'static str {
+        match self {
+            Start::Optimize => "optimize",
+            Start::GameTest => "test-my-game",
+            Start::Analysis => "analysis",
+        }
+    }
+
+    fn page(self) -> Page {
+        match self {
+            Start::Optimize => Page::Optimize,
+            Start::GameTest => Page::GameTest,
+            Start::Analysis => Page::Analysis,
+        }
+    }
+
+    /// Signalled when an open Settings window should go to this page.
+    fn event(self) -> String {
+        format!("Local\\LuxReplayPage-{}", self.arg())
+    }
+}
+
 const LABEL_W: f32 = 150.0;
 const CONTROL_W: f32 = 340.0;
 const ICON: &[u8] = include_bytes!("../assets/icon64.rgba");
 
-pub fn run(optimize: bool) {
+pub fn run(start: Option<Start>) {
     let development = cfg!(debug_assertions) && std::env::var_os("LUXREPLAY_UI").is_some();
     if !development && focus_existing_window() {
-        if optimize {
-            signal(optimize_event());
+        if let Some(s) = start {
+            link::signal(&s.event());
         }
         return;
     }
@@ -38,7 +73,7 @@ pub fn run(optimize: bool) {
             .with_icon(egui::IconData { rgba: ICON.to_vec(), width: 64, height: 64 }),
         ..Default::default()
     };
-    let _ = eframe::run_native("LuxReplay", opts, Box::new(|cc| Ok(Box::new(Settings::new(&cc.egui_ctx, optimize)))));
+    let _ = eframe::run_native("LuxReplay", opts, Box::new(|cc| Ok(Box::new(Settings::new(&cc.egui_ctx, start)))));
 }
 
 /// Settings opened twice: bring the first window to the front instead of showing a second one.
@@ -55,20 +90,6 @@ fn focus_existing_window() -> bool {
         }
         let _ = SetForegroundWindow(hwnd);
         true
-    }
-}
-
-/// Signalled when an open Settings window should go to the Optimize page.
-fn optimize_event() -> Option<windows::Win32::Foundation::HANDLE> {
-    use windows::Win32::System::Threading::CreateEventW;
-    unsafe { CreateEventW(None, false, false, &app::instance_name("Local\\LuxReplayOptimizePage")) }.ok()
-}
-
-fn signal(event: Option<windows::Win32::Foundation::HANDLE>) {
-    if let Some(e) = event {
-        unsafe {
-            let _ = windows::Win32::System::Threading::SetEvent(e);
-        }
     }
 }
 
@@ -93,10 +114,17 @@ enum Page {
     Hotkeys,
     General,
     Optimize,
+    GameTest,
+    Analysis,
 }
 
 impl Page {
-    const ALL: [Page; 6] = [Page::Replay, Page::Recording, Page::Audio, Page::Hotkeys, Page::General, Page::Optimize];
+    const ALL: [Page; 8] = [Page::Replay, Page::Recording, Page::Audio, Page::Hotkeys, Page::General, Page::Optimize, Page::GameTest, Page::Analysis];
+
+    /// Pages that do something instead of holding settings.
+    fn is_tool(self) -> bool {
+        matches!(self, Page::Optimize | Page::GameTest | Page::Analysis)
+    }
 
     fn title(self) -> &'static str {
         match self {
@@ -106,6 +134,8 @@ impl Page {
             Page::Hotkeys => "Hotkeys",
             Page::General => "General",
             Page::Optimize => "Optimize",
+            Page::GameTest => "Test My Game",
+            Page::Analysis => "Analysis",
         }
     }
 
@@ -115,8 +145,10 @@ impl Page {
             Page::Recording => "File format, video encoder and quality",
             Page::Audio => "What is heard in your clips",
             Page::Hotkeys => "Work everywhere, also inside games",
-            Page::General => "Startup, priority and feedback",
+            Page::General => "Startup and feedback",
             Page::Optimize => "Finds the best settings for this PC by trying them out",
+            Page::GameTest => "Measures your own game without and with recording",
+            Page::Analysis => "What the tests found, why, and what to do about it",
         }
     }
 }
@@ -159,10 +191,8 @@ fn reset_page(cfg: &mut Config, page: Page, encoder: EncoderSettings) {
         Page::General => {
             cfg.notify_sound = d.notify_sound;
             cfg.show_tips = d.show_tips;
-            cfg.cpu_priority = d.cpu_priority;
-            cfg.gpu_priority = d.gpu_priority;
         }
-        Page::Optimize => {} // has no settings of its own
+        Page::Optimize | Page::GameTest | Page::Analysis => {} // have no settings of their own
     }
 }
 
@@ -222,13 +252,15 @@ struct Settings {
     autostart_saved: bool,
     autostart_stale: bool,
     optimize: OptimizePage,
-    /// Receives something when the tray menu asks for the Optimize page.
-    go_to_optimize: Option<Receiver<()>>,
+    game_test: GamePage,
+    analysis: AnalysisPage,
+    /// Pages the tray menu asks for.
+    go_to: Option<Receiver<Page>>,
     was_focused: bool,
 }
 
 impl Settings {
-    fn new(ctx: &egui::Context, optimize: bool) -> Self {
+    fn new(ctx: &egui::Context, start: Option<Start>) -> Self {
         apply_style(ctx);
         let (mut cfg, config_problems) = Config::load_with_report();
         let saved = cfg.clone();
@@ -242,7 +274,7 @@ impl Settings {
             repaint.request_repaint();
         });
         #[allow(unused_mut)]
-        let mut page = if optimize { Page::Optimize } else { Page::Replay };
+        let mut page = start.map_or(Page::Replay, Start::page);
         #[cfg(debug_assertions)] // development aid: LUXREPLAY_UI=<page number>[,light|dark]
         if let Ok(v) = std::env::var("LUXREPLAY_UI") {
             page = v.chars().next().and_then(|c| c.to_digit(10)).and_then(|n| Page::ALL.get(n as usize).copied()).unwrap_or(page);
@@ -255,7 +287,9 @@ impl Settings {
         Settings {
             page,
             optimize: OptimizePage::new(&saved),
-            go_to_optimize: watch_optimize_event(ctx),
+            game_test: GamePage::new(),
+            analysis: AnalysisPage::default(),
+            go_to: Some(watch_page_events(ctx)),
             icon: ctx.load_texture("icon", egui::ColorImage::from_rgba_unmultiplied([64, 64], ICON), egui::TextureOptions::LINEAR),
             saved,
             cfg,
@@ -329,7 +363,13 @@ impl Settings {
     }
 
     /// Save what the optimizer recommends. Other changes on the pages stay as they are, saved or not.
-    fn use_optimized(&mut self, new: Config) {
+    fn use_optimized(&mut self, mut new: Config) -> bool {
+        let wanted = new.video_encoder;
+        new.sanitize();
+        if new.video_encoder != wanted {
+            self.status = format!("Not saved: {} files can't hold video of {}. Choose another file format first, such as MP4 or MKV.", new.record_format.label(), wanted.label());
+            return false;
+        }
         match new.save() {
             Ok(()) => {
                 merge(&mut self.cfg, &new);
@@ -337,8 +377,21 @@ impl Settings {
                 self.config_problems.clear();
                 self.note.clear();
                 self.status = "Saved. The recorder picks it up within a couple of seconds.".into();
+                true
             }
-            Err(e) => self.status = format!("Could not save settings: {e}"),
+            Err(e) => {
+                self.status = format!("Could not save settings: {e}");
+                false
+            }
+        }
+    }
+
+    /// Save what the analysis suggests, and nothing else that is changed on the pages.
+    fn use_suggestion(&mut self, change: Change) {
+        let mut new = self.saved.clone();
+        change(&mut new);
+        if self.use_optimized(new) {
+            change(&mut self.cfg);
         }
     }
 
@@ -601,7 +654,7 @@ impl Settings {
         let caps = self.encoders.iter().find(|c| c.kind == s.encoder).cloned().unwrap_or_else(|| EncoderCaps::full(s.encoder));
         card(ui, "Video encoder", |ui| {
             let choices = system::encoder_choices(&self.encoders, self.cfg.record_format);
-            row(ui, "Encoder", "Only encoders that work on this PC and fit the recording format are listed.\nChanging it fills in the recommended settings for that encoder.", |ui| {
+            row(ui, "Encoder", "Only encoders that work on this PC and fit the recording format are listed.\nChanging it fills in LuxReplay's recommended default settings for that encoder.", |ui| {
                 if self.probe.is_some() {
                     ui.label(s.encoder.label());
                     ui.spinner();
@@ -614,7 +667,7 @@ impl Settings {
                         }
                     });
                     if pick != s.encoder {
-                        s.switch_encoder(pick);
+                        s = EncoderSettings::defaults_for(pick, system::clip_size(self.monitor(), &self.cfg), self.cfg.fps);
                         if let Some(c) = self.encoders.iter().find(|c| c.kind == pick) {
                             c.fit(&mut s);
                         }
@@ -637,7 +690,7 @@ impl Settings {
             self.page = Page::Optimize;
         }
         if s.encoder != before.encoder {
-            self.status = format!("Recommended settings for {} are filled in.", s.encoder.label());
+            self.status = format!("LuxReplay's recommended default settings for {} are filled in.", s.encoder.label());
         }
         if s != before {
             self.cfg.set_encoder_settings(s);
@@ -773,22 +826,6 @@ impl Settings {
             });
             row(ui, "Appearance", "", |ui| {
                 ui.weak("Follows the Windows light / dark setting");
-            });
-        });
-        card(ui, "Priority", |ui| {
-            row(ui, "CPU priority", "Above Normal and High favor recording under CPU-heavy load.", |ui| {
-                combo(ui, "cpu", self.cfg.cpu_priority.label(), |ui| {
-                    for p in CpuPriority::ALL {
-                        ui.selectable_value(&mut self.cfg.cpu_priority, p, p.label());
-                    }
-                });
-            });
-            row(ui, "GPU priority", "High favors recording over a GPU-heavy game; lower levels favor the game.", |ui| {
-                combo(ui, "gpu", self.cfg.gpu_priority.label(), |ui| {
-                    for p in GpuPriority::ALL {
-                        ui.selectable_value(&mut self.cfg.gpu_priority, p, p.label());
-                    }
-                });
             });
         });
         card(ui, "Debugging", |ui| {
@@ -947,18 +984,19 @@ pub fn warn_color(ui: &egui::Ui) -> Color32 {
     }
 }
 
-fn watch_optimize_event(ctx: &egui::Context) -> Option<Receiver<()>> {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-    let event = optimize_event()?.0 as usize; // stays open until the process ends
+fn watch_page_events(ctx: &egui::Context) -> Receiver<Page> {
     let (tx, rx) = channel();
-    let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        while unsafe { WaitForSingleObject(HANDLE(event as *mut _), INFINITE) }.0 == 0 && tx.send(()).is_ok() {
-            ctx.request_repaint();
-        }
-    });
-    Some(rx)
+    for s in Start::ALL {
+        let Some(event) = link::open_event(&s.event()) else { continue };
+        let (tx, ctx) = (tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            link::wait_for(event, || {
+                let _ = tx.send(s.page());
+                ctx.request_repaint();
+            })
+        });
+    }
+    rx
 }
 
 /// Both themes are set up once; egui then shows the one Windows is set to, also when it changes
@@ -1006,10 +1044,21 @@ impl eframe::App for Settings {
             self.refit();
         }
         if self.optimize.finished() {
+            self.page = Page::Optimize; // whatever page is open meanwhile, that is what the user waits for
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if let Some(report) = self.optimize.report().filter(|_| self.optimize.succeeded()) {
+                self.analysis.open(report); // ready for whoever wants more than the result on this page
+            }
         }
-        if self.go_to_optimize.as_ref().is_some_and(|rx| rx.try_iter().last().is_some()) {
-            self.page = Page::Optimize;
+        if let Some(report) = self.game_test.finished() {
+            self.analysis.open(report);
+            self.page = Page::Analysis;
+            // The user is still in the game: the taskbar may blink, but nothing may take the focus.
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+        if let Some(page) = self.go_to.as_ref().and_then(|rx| rx.try_iter().last()) {
+            self.page = page;
+            self.analysis.refresh();
         }
         // Coming back to the window: monitors or a microphone may have been plugged in meanwhile.
         let focused = ctx.input(|i| i.focused);
@@ -1045,6 +1094,7 @@ impl Settings {
                 let button = egui::Button::selectable(self.page == p, text).min_size(egui::vec2(140.0, 34.0));
                 if ui.add(button).clicked() {
                     self.page = p;
+                    self.analysis.refresh();
                     self.capturing_hotkey = None;
                     self.tip = None;
                     self.next_tip = None;
@@ -1071,7 +1121,7 @@ impl Settings {
                 // The recommended encoder is only known once this PC has been checked.
                 let ready = self.page != Page::Recording || self.probe.is_none();
                 let tip = format!("Resets the settings on the {} page. Nothing is saved until you press Apply.", self.page.title());
-                if self.page != Page::Optimize && ui.add_enabled(ready, egui::Button::new("Defaults")).on_hover_text(tip).clicked() {
+                if !self.page.is_tool() && ui.add_enabled(ready, egui::Button::new("Defaults")).on_hover_text(tip).clicked() {
                     self.defaults();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1115,11 +1165,21 @@ impl Settings {
                                 self.use_optimized(new);
                             }
                         }
+                        Page::GameTest => {
+                            if self.game_test.show(ui, &self.saved) {
+                                self.page = Page::Hotkeys;
+                            }
+                        }
+                        Page::Analysis => {
+                            if let Some(change) = self.analysis.show(ui, &self.saved) {
+                                self.use_suggestion(change);
+                            }
+                        }
                     });
                 });
             });
         });
-        if let Some(topic) = advice::changed(&before, &self.cfg).filter(|_| self.page != Page::Optimize) {
+        if let Some(topic) = advice::changed(&before, &self.cfg).filter(|_| !self.page.is_tool()) {
             self.next_tip = Some(topic);
         }
         // Nothing pops up while a slider is being dragged.
@@ -1173,8 +1233,6 @@ mod tests {
             notify_sound: false,
             hdr_to_sdr: false,
             mic_boost_percent: 200,
-            cpu_priority: CpuPriority::High,
-            gpu_priority: GpuPriority::High,
             show_tips: false,
             // config.toml only, not on any page
             hdr_paper_white_nits: 0,
@@ -1191,7 +1249,9 @@ mod tests {
         Settings {
             page,
             optimize: OptimizePage::new(&Config::default()),
-            go_to_optimize: None,
+            game_test: GamePage::new(),
+            analysis: AnalysisPage::default(),
+            go_to: None,
             icon: ctx.load_texture("icon", egui::ColorImage::from_rgba_unmultiplied([64, 64], ICON), egui::TextureOptions::LINEAR),
             cfg: Config::default(),
             saved: Config::default(),

@@ -4,6 +4,7 @@
 mod advice;
 mod config;
 mod encopts;
+mod grade;
 mod hdr;
 mod hotkey;
 mod logger;
@@ -12,6 +13,8 @@ mod pacer;
 mod ring;
 mod util;
 
+#[cfg(windows)]
+mod analysis;
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
@@ -26,6 +29,8 @@ mod encoder;
 mod ffmpeg;
 #[cfg(windows)]
 mod folderpick;
+#[cfg(windows)]
+mod gametest;
 #[cfg(windows)]
 mod mux;
 #[cfg(windows)]
@@ -54,12 +59,15 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == optimize::SCENE) {
         return optimize::scene::run(args.get(i + 1).and_then(|m| m.parse().ok()).unwrap_or(0));
     }
+    if args.iter().any(|a| a == gametest::CONDUCT) {
+        return gametest::conduct();
+    }
     if let Err(e) = ffmpeg::load() {
         app::fatal(&e);
         return;
     }
     if args.iter().any(|a| a == "--settings") {
-        settings::run(args.iter().any(|a| a == settings::OPTIMIZE));
+        settings::run(settings::Start::ALL.into_iter().find(|s| args.iter().any(|a| a == s.arg())));
     } else {
         logger::init(config::Config::load().debug_log);
         // --autostart is what the Task Scheduler entry passes: if LuxReplay is already running

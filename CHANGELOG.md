@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.3.0
+
+- **Recording costs games less.** In games that run much faster than the clip, Windows now copies only the pictures the clip needs instead of every frame. In the test scene at 300 fps, recording at 60 fps cost 4 to 5% of the frame rate instead of 9%.
+- **Smoother clips.** LuxReplay asked Windows for at most one picture per millisecond, which made Windows leave out frames of many games, and the clip repeated old ones. That limit is gone. Known issue: at 120 fps, and next to games that keep the graphics card fully busy, up to half of the game's frames can still be missing, so the clip repeats some.
+- **Test My Game** (Settings, or the tray menu): measures your own game without and with recording, started with the logging hotkey from inside the game. Games whose protection against cheating doesn't let other programs look are counted at the monitor.
+- **Analysis** (Settings, or the tray menu): explains the reports of Optimize, Test My Game and the debug terminal, with figures, reasons and suggestions you can apply with one click. Opens by itself after Test My Game, and reads older reports.
+- **Optimize guides itself.** After the baselines it records LuxReplay's recommended default settings. If that runs well, it raises the quality until something gives; if not, it lowers it bit by bit until the grade is good. It knows what each setting does and what it costs, so it suspects the most likely culprit first, for example look-ahead when the game stutters, tests that, and puts the setting back if it was innocent.
+- **Optimize is made to be faster.** It tests one encoder, the one that fits your answer about sharing, and only quality from 16 to 24: lower numbers grow files for a difference nobody sees, higher ones look visibly worse. If the finest settings run well, the lighter ones aren't recorded.
+- **P6 and P7 of NVIDIA's H.264 encoder no longer lose frames.** These presets look ahead by themselves, even with look-ahead switched off, and held on to more frames than LuxReplay had room for: up to 47% of a clip's frames were missing. Off now means off, and there is room enough for every preset.
+- Stopping a recording can no longer damage memory: NVIDIA's encoder could still look at pictures that were already freed.
+- **Optimize keeps the resolution you selected** and no longer tries lower ones. The question whether clips should stay smooth or sharp is gone with that.
+- **Grades:** Optimize grades every recording from A+ to F for quality and for performance and recommends the best overall grade. *Test My Game* grades your own game the same way and compares it with your last test of it, so you can change a setting and try to do better.
+- **A second baseline:** Optimize also measures a bare recorder with the lowest settings there are, so that settings are only graded by what they add to it.
+- **Optimize explains more.** Next to the recommendation it shows other good choices that you can apply with one click, what caused problems and what each setting costs and brings on your PC with the figures behind it, a score for how close the picture is to the original, and a table of every recording that you can sort. While it runs, the Settings window shows the current step. The report and the analysis contain all of this too.
+- **CPU priority and GPU priority are gone.** They never showed a benefit in tests. A `config.toml` that still has them loads as before.
+- **Every encoder has its own recommended default settings,** and choosing an encoder fills in all of them, including bitrates that suit your clips. Intel AV1 uses constant QP, and SVT-AV1 and AOM use CRF 30 and speed 8. Settings you already have are not changed.
+- The marks and arrows on the Optimize and Analysis pages are no longer shown as empty boxes.
+- The mini game no longer starts over several times while it finds the right speed for your PC, has tidier overlays, fades to black when it starts over, and shows a pause symbol while picture quality is compared.
+- Less work in the background: sound is collected 30 instead of 100 times a second, and the check for HDR no longer goes through all monitors each time.
+- The debug terminal's reports show how long Windows takes to hand over a picture.
+
 ## 1.2.0
 
 - **Optimize for this PC** (Settings > Optimize, or the tray menu): answer a few questions, and a self-playing mini game tests your PC for a few minutes. LuxReplay records it with different settings, measures what each costs the game, and recommends the best quality that leaves headroom. It saves a short clip to check the real file size, then deletes it. A fixed refresh rate, G-SYNC or V-Sync doesn't affect the result. Each test leaves a report that an AI such as ChatGPT or Claude can explain. You see the result and the reasons before anything changes, and only resolution, frame rate, video encoder settings and GPU priority can change.
@@ -9,7 +30,7 @@
 - **More video encoders:** NVIDIA NVENC, AMD AMF and Intel Quick Sync, plus x264, SVT-AV1 and AOM AV1 on the processor.
 - **Full encoder settings** like in OBS, replacing the Low to Ultra quality presets: rate control, keyframe interval, preset, tuning, multipass, profile, look-ahead, adaptive quantization, B-frames and custom options.
 - **Choosing an encoder fills in its recommended settings**, for example the High profile for H.264 and Main for HEVC.
-- **Defaults chosen for quality and compatibility:** NVIDIA cards aim for a constant quality with a ceiling that suits your monitor (40 Mbps at 1080p, 70 at 1440p, 150 at 4K), so busy scenes no longer fill the memory, and sound is AAC, which plays everywhere.
+- **Defaults from OBS's own [recording guide](https://obsproject.com/kb/advanced-recording-settings-guide):** on NVIDIA cards Constant QP 20, P5, High Quality, two passes (quarter resolution), High profile, adaptive quantization and 2 B-frames; AMD, Intel and x264 get the guide's values for them. Sound is AAC, which plays everywhere. Existing settings are not changed.
 - **New installations** save to `LuxReplay-Clips` in your Videos folder (also when OneDrive or you moved it), show the mouse cursor, and leave the microphone off until you switch it on. Existing settings are not changed.
 - Monitors wider than 4096 pixels get the HEVC encoder by default, because graphics cards can't encode H.264 that wide.
 - The **Defaults** button resets only the page you are on.

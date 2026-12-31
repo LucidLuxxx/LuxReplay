@@ -136,7 +136,12 @@ pub fn default_encoder_settings(cfg: &Config) -> EncoderSettings {
     let monitor = chosen_monitor(&monitors, cfg);
     let size = clip_size(monitor, cfg);
     let best = best_encoder(monitor.map_or(0, |m| m.gpu_vendor), size, ffmpeg::encoder_works);
-    EncoderSettings::defaults_for(best, size, cfg.fps)
+    let s = EncoderSettings::defaults_for(best, size, cfg.fps);
+    // Older Intel graphics don't have the recommended ICQ, but all have constant QP.
+    if best.family() == Family::Qsv && !ffmpeg::settings_work(&s) {
+        return EncoderSettings { rate_control: RateControl::Cqp, ..s };
+    }
+    s
 }
 
 /// Size of the clips recorded from this monitor.

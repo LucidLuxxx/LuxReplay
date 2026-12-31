@@ -15,7 +15,8 @@ macro_rules! metrics {
 
 metrics! {
     Fps, "Frames encoded", "fps", 1, "should equal the chosen frame rate";
-    Delivered, "Frames from Windows", "fps", 1, "how often the screen changes; low on a still desktop, which is normal";
+    Delivered, "Frames from Windows", "fps", 1, "new pictures LuxReplay had Windows copy; in fast games only as many as the clip needs, which saves the game work; low on a still desktop, which is normal";
+    Late, "Picture delay", "ms", 1, "time from the moment a picture is shown until Windows hands it over; long when the game keeps the graphics card full";
     Repeated, "Frames repeated", "/s", 1, "the screen had not changed; normal when the game or desktop is slower than the recording";
     Lost, "Frames lost", "/s", 1, "dropped or skipped because the encoder or the PC could not keep up; should be 0";
     EncodeMs, "Time per frame", "ms", 2, "average time LuxReplay spends in the encoder call; must stay well below 1000 / fps";
@@ -50,6 +51,7 @@ impl Sample {
         if let Some(r) = rates {
             set(M::Fps, Some(r.encoded));
             set(M::Delivered, Some(r.arrived));
+            set(M::Late, r.late_ms);
             set(M::Repeated, Some(r.repeated));
             set(M::Lost, Some(r.dropped + r.skipped));
             set(M::EncodeMs, r.encode_ms);
@@ -199,7 +201,7 @@ fn wrong(now: &Snapshot, s: &Sample) -> Vec<(&'static str, String)> {
         return out;
     };
     if s.get(M::Lost).is_some_and(|v| v >= 1.0) {
-        let help = if rec.hardware { "Try a faster preset, a lower frame rate or resolution, or a higher GPU priority." } else { "Try a graphics card encoder or a faster preset." };
+        let help = if rec.hardware { "Try a faster preset, or a lower frame rate or resolution." } else { "Try a graphics card encoder or a faster preset." };
         out.push(("Frames are lost", format!("The encoder can't keep up. {help}")));
     }
     // A high percentage alone means nothing: an idle graphics card clocks down until it is just enough.
@@ -355,7 +357,7 @@ fn choices(encoders: &[EncoderCaps]) -> String {
     let names = |list: &[crate::encopts::Choice]| list.iter().map(|c| c.1).collect::<Vec<_>>().join(", ");
     let mut o = String::from(
         "Settings pages: Replay (length, memory limit, monitor, resolution, frame rate), Recording (format, encoder and its settings), \
-         Audio, Hotkeys, General (CPU and GPU priority).\nResolutions: ",
+         Audio, Hotkeys, General.\nResolutions: ",
     );
     o.push_str(&crate::config::Resolution::ALL.map(|r| r.label()).join(", "));
     o.push_str("\nFrame rates: 30, 60, 120 (not above what the monitor shows)\n");

@@ -27,6 +27,8 @@ struct RawPacket {
 #[repr(C)]
 struct RawEnc(c_void);
 #[repr(C)]
+struct RawDec(c_void);
+#[repr(C)]
 struct RawParams(c_void);
 #[repr(C)]
 struct RawMux(c_void);
@@ -53,8 +55,11 @@ unsafe extern "C" {
     fn lux_mux_open(path: *const c_char, format: *const c_char, video: *const RawParams, fps: c_int, audio: *const RawAudio, naudio: c_int, opts: *const Kv, n: c_int, err: *mut c_char, errlen: c_int) -> *mut RawMux;
     fn lux_mux_write(m: *mut RawMux, stream: c_int, data: *const u8, size: c_int, pts: i64, dts: i64, duration: i64, key: c_int, err: *mut c_char, errlen: c_int) -> c_int;
     fn lux_mux_close(m: *mut RawMux, err: *mut c_char, errlen: c_int) -> c_int;
-    #[cfg(test)]
     fn lux_enc_flush(e: *mut RawEnc) -> c_int;
+    fn lux_dec_open(codecs: *const c_char, par: *const RawParams) -> *mut RawDec;
+    fn lux_dec_send(d: *mut RawDec, data: *const u8, size: c_int, pts: i64) -> c_int;
+    fn lux_dec_receive(d: *mut RawDec, y: *mut *const u8, pitch: *mut c_int, w: *mut c_int, h: *mut c_int, pts: *mut i64) -> c_int;
+    fn lux_dec_free(d: *mut RawDec);
     #[cfg(test)]
     fn lux_check_option(codec: *const c_char, key: *const c_char, value: *const c_char) -> c_int;
 }
@@ -177,7 +182,9 @@ impl Encoder {
     }
 }
 
-pub struct VideoEncoder(Encoder);
+/// With every texture it was given: NVIDIA's encoder still looks at them when it closes, and must not find freed memory.
+/// (Fields are dropped in this order.)
+pub struct VideoEncoder(Encoder, Vec<ID3D11Texture2D>);
 
 /// `Full` = take the finished packets out first, then send the same frame again.
 #[derive(PartialEq, Eq, Debug)]
@@ -208,11 +215,14 @@ impl VideoEncoder {
             let len = err.len();
             lux_venc_open(codec.as_ptr(), w as c_int, h as c_int, fps as c_int, device.map_or(null_mut(), |d| d.as_raw()), kv, n, err.ptr(), len)
         })?;
-        NonNull::new(raw).map(|p| VideoEncoder(Encoder(p))).ok_or_else(|| err.text())
+        NonNull::new(raw).map(|p| VideoEncoder(Encoder(p), Vec::new())).ok_or_else(|| err.text())
     }
 
     /// `keep` is dropped once the encoder is completely done with the texture.
     pub fn send_texture<T: Send + 'static>(&mut self, tex: &ID3D11Texture2D, pts: i64, keep: T) -> Result<Sent, String> {
+        if !self.1.contains(tex) {
+            self.1.push(tex.clone());
+        }
         let opaque = Box::into_raw(Box::new(keep)) as *mut c_void;
         sent(unsafe { lux_venc_send_texture(self.0 .0.as_ptr(), tex.as_raw(), pts, opaque, drop_box::<T>) })
     }
@@ -232,9 +242,47 @@ impl VideoEncoder {
         self.0.params()
     }
 
-    #[cfg(test)]
+    /// No more frames will come; `receive` then has the rest.
     pub fn flush(&mut self) {
         unsafe { lux_enc_flush(self.0 .0.as_ptr()) };
+    }
+}
+
+/// Turns encoded video back into pictures.
+pub struct Decoder(NonNull<RawDec>);
+
+impl Decoder {
+    pub fn open(kind: VideoEncoderKind, params: &CodecParams) -> Result<Decoder, String> {
+        use crate::encopts::VideoCodec::*;
+        let names = cstr(match kind.codec() { H264 => "h264", Hevc => "hevc", Av1 => "libdav1d av1" })?;
+        NonNull::new(unsafe { lux_dec_open(names.as_ptr(), params.0.as_ptr()) }).map(Decoder).ok_or("no decoder".to_string())
+    }
+
+    /// An empty `data` ends it. `each` gets the brightness of every finished picture: data, bytes per row, width,
+    /// height, and its number.
+    pub fn decode(&mut self, data: &[u8], pts: i64, mut each: impl FnMut(&[u8], usize, usize, usize, i64)) -> Result<(), String> {
+        let failed = |r: c_int| format!("the clip can't be decoded (error {r})");
+        let r = unsafe { lux_dec_send(self.0.as_ptr(), data.as_ptr(), data.len() as c_int, pts) };
+        if r < 0 {
+            return Err(failed(r));
+        }
+        loop {
+            let (mut y, mut pitch, mut w, mut h, mut pts) = (null(), 0, 0, 0, 0);
+            match unsafe { lux_dec_receive(self.0.as_ptr(), &mut y, &mut pitch, &mut w, &mut h, &mut pts) } {
+                1 if pitch >= w && w > 0 && h > 0 => {
+                    let picture = unsafe { std::slice::from_raw_parts(y, pitch as usize * (h as usize - 1) + w as usize) };
+                    each(picture, pitch as usize, w as usize, h as usize, pts);
+                }
+                0 => return Ok(()),
+                e => return Err(failed(e)),
+            }
+        }
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe { lux_dec_free(self.0.as_ptr()) }
     }
 }
 
@@ -385,8 +433,82 @@ mod tests {
         assert!(bad.is_empty(), "{bad:#?}");
     }
 
+    /// The most textures the encoder kept at once.
+    fn most_held(gpu: &crate::capture::Gpu, s: &EncoderSettings) -> Result<usize, String> {
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 640,
+            Height: 360,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut enc = VideoEncoder::open(s, 640, 360, 60, Some(&gpu.device))?;
+        // Like the recorder, which uses the same textures again.
+        let mut pool = Vec::new();
+        for _ in 0..56 {
+            let mut tex = None;
+            unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.map_err(|e| e.to_string())?;
+            pool.push((tex.unwrap(), Arc::new(())));
+        }
+        let mut most = 0;
+        for pts in 0..80 {
+            let (tex, user) = pool.iter().find(|t| Arc::strong_count(&t.1) == 1).ok_or("it keeps them all")?;
+            while enc.send_texture(tex, pts, user.clone())? == Sent::Full {
+                enc.receive(|_| ())?;
+            }
+            // Slower than it can encode them, as in a recording: what is still there is there on purpose.
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            enc.receive(|_| ())?;
+            most = most.max(pool.iter().filter(|t| Arc::strong_count(&t.1) > 1).count());
+        }
+        Ok(most)
+    }
+
+    /// If it keeps more than expected, the recorder runs out of textures and loses frames, as it did with P6 and P7.
+    #[test]
+    fn no_encoder_keeps_more_frames_than_expected() {
+        load().unwrap();
+        let Ok(source) = crate::capture::open_source(0) else { return }; // no monitor
+        let mut wrong = Vec::new();
+        for enc in VideoEncoderKind::ALL.into_iter().filter(|e| e.takes_d3d11() && encoder_works(*e)) {
+            let base = EncoderSettings::defaults(enc);
+            let mut all = Vec::new();
+            for (p, _) in enc.presets() {
+                let s = EncoderSettings { preset: p.to_string(), ..base.clone() };
+                all.push(EncoderSettings { lookahead: true, ..s.clone() });
+                for b_frames in [0, 2, 4].into_iter().filter(|b| *b <= enc.max_b_frames().unwrap_or(0)) {
+                    all.push(EncoderSettings { b_frames, ..s.clone() });
+                }
+                if enc.rate_controls().contains(&RateControl::Lossless) {
+                    all.push(EncoderSettings { rate_control: RateControl::Lossless, ..s.clone() });
+                }
+            }
+            for (t, _) in enc.tunings() {
+                all.push(EncoderSettings { tuning: t.to_string(), ..base.clone() });
+            }
+            all.push(EncoderSettings { custom: "rc-lookahead=20".into(), ..base.clone() });
+            for s in all {
+                // (Not every graphics card has every option.)
+                match most_held(&source.gpu, &s) {
+                    Ok(n) if n <= s.frames_held() => {}
+                    Err(e) if VideoEncoder::open(&s, 640, 360, 60, None).is_err() => eprintln!("{e}"),
+                    other => wrong.push(format!("{} {} {} b={} la={} {:?}: {other:?} instead of {}", enc.label(), s.preset, s.tuning, s.b_frames, s.lookahead, s.rate_control, s.frames_held())),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn a_bad_custom_option_is_reported_by_name() {
+
         let mut s = EncoderSettings::defaults(VideoEncoderKind::X264);
         s.rate_control = RateControl::Crf;
         assert!(VideoEncoder::open(&s, 320, 240, 30, None).is_ok());

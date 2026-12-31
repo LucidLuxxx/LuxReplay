@@ -79,6 +79,8 @@ pub struct Rec {
     pub fps: u32,
     pub hardware: bool,
     pub arrived: u64,
+    /// Time from the moment pictures were shown until LuxReplay had them, all together.
+    pub late_us: u64,
     pub kept: u64,
     pub dropped: u64,
     pub superseded: u64,
@@ -115,6 +117,8 @@ pub struct Rates {
     pub skipped: f64,
     pub encoded: f64,
     pub kbps: f64,
+    /// Average milliseconds from the moment a picture is shown until LuxReplay has it.
+    pub late_ms: Option<f64>,
     /// Average milliseconds per frame.
     pub encode_ms: Option<f64>,
 }
@@ -129,6 +133,7 @@ impl Rates {
         }
         let per = |x: u64, y: u64| y.saturating_sub(x) as f64 / secs;
         let frames = b.encoded.saturating_sub(a.encoded);
+        let pictures = b.arrived.saturating_sub(a.arrived);
         Some(Rates {
             arrived: per(a.arrived, b.arrived),
             dropped: per(a.dropped, b.dropped),
@@ -136,6 +141,7 @@ impl Rates {
             skipped: per(a.skipped, b.skipped),
             encoded: per(a.encoded, b.encoded),
             kbps: per(a.encoded_bytes, b.encoded_bytes) * 8.0 / 1000.0,
+            late_ms: (pictures > 0).then(|| b.late_us.saturating_sub(a.late_us) as f64 / pictures as f64 / 1000.0),
             encode_ms: (frames > 0).then(|| b.encode_us.saturating_sub(a.encode_us) as f64 / frames as f64 / 1000.0),
         })
     }
@@ -197,14 +203,17 @@ pub fn lost() -> u32 {
     LOST.load(Ordering::Relaxed)
 }
 
-fn toggle_event_name() -> HSTRING {
-    crate::app::instance_name("Local\\LuxReplayDebugToggle")
-}
+const TOGGLE: &str = "Local\\LuxReplayDebugToggle";
 
 /// Let the open terminal start or stop logging. False when there is none.
 pub fn toggle_logging() -> bool {
+    signal(TOGGLE)
+}
+
+/// Wakes whoever waits for this event. False when nobody does.
+pub fn signal(event: &str) -> bool {
     unsafe {
-        let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, &toggle_event_name()) else { return false };
+        let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, &crate::app::instance_name(event)) else { return false };
         let done = SetEvent(event).is_ok();
         let _ = CloseHandle(event);
         done
@@ -216,13 +225,23 @@ pub fn toggle_logging() -> bool {
 /// Calls `f` each time the recorder wants logging started or stopped (`toggle_logging`).
 pub fn on_toggle(f: impl Fn() + Send + 'static) {
     // Created before the thread starts, so that no key press is missed.
-    let Ok(event) = (unsafe { CreateEventW(None, false, false, &toggle_event_name()) }) else { return };
-    let event = event.0 as usize; // stays open until the process ends
-    std::thread::spawn(move || {
-        while unsafe { WaitForSingleObject(HANDLE(event as *mut _), INFINITE) } == WAIT_OBJECT_0 {
-            f();
-        }
-    });
+    if let Some(event) = open_event(TOGGLE) {
+        std::thread::spawn(move || wait_for(event, f));
+    }
+}
+
+/// An event for `signal`. It stays open until the process ends.
+pub struct Event(usize);
+
+pub fn open_event(name: &str) -> Option<Event> {
+    unsafe { CreateEventW(None, false, false, &crate::app::instance_name(name)) }.ok().map(|h| Event(h.0 as usize))
+}
+
+/// Calls `f` each time the event is signalled. Does not return.
+pub fn wait_for(event: Event, mut f: impl FnMut()) {
+    while unsafe { WaitForSingleObject(HANDLE(event.0 as *mut _), INFINITE) } == WAIT_OBJECT_0 {
+        f();
+    }
 }
 
 /// The pipe of this terminal, before the recorder has connected.

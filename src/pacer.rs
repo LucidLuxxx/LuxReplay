@@ -4,13 +4,16 @@
 //! nothing new arrived (a "duplicate"), so the file is a true constant-rate video, like OBS makes.
 //!
 //! Ticks sit on an exact grid `base + k / fps` (computed with integer maths, so no drift), and
-//! are emitted two frame intervals after their time so the closest captured frame is available.
+//! are emitted up to two frame intervals after their time so the closest captured frame is available.
 
 pub const HNS: i64 = 10_000_000;
 
 pub struct Pacer {
     fps: i64,
     delay: i64,
+    /// `delay` while capturing is being saved; see `follow`.
+    saving_delay: i64,
+    saving: bool,
     /// Behind by more than this and we skip ahead instead of emitting a burst of catch-up frames.
     stall: i64,
     base: Option<i64>,
@@ -23,7 +26,7 @@ impl Pacer {
     pub fn new(fps: u32) -> Self {
         let fps = fps.max(1) as i64;
         let interval = HNS / fps;
-        Pacer { fps, delay: 2 * interval, stall: (4 * interval).max(HNS / 10), base: None, k: 0, skipped: 0 }
+        Pacer { fps, delay: 2 * interval, saving_delay: 2 * interval, saving: false, stall: (4 * interval).max(HNS / 10), base: None, k: 0, skipped: 0 }
     }
 
     /// Tell the pacer a captured frame (with capture time `pts`) has arrived. The first one
@@ -32,6 +35,34 @@ impl Pacer {
         if self.base.is_none() {
             self.base = Some(pts);
             self.k = 0;
+        }
+    }
+
+    /// `Saver` changed its mind.
+    pub fn set_saving(&mut self, on: bool) {
+        self.saving = on;
+    }
+
+    fn delay(&self) -> i64 {
+        if self.saving { self.saving_delay } else { self.delay }
+    }
+
+    /// While capturing is being saved, Windows takes its next picture some time after it was given a buffer,
+    /// always about the same. The buffer is given at the time of a tick, so by moving that, the pictures
+    /// arrive when the clip needs them. `pts` is the time of one that was taken.
+    pub fn follow(&mut self, pts: i64) {
+        let Some(base) = self.base.filter(|_| self.saving) else { return };
+        let interval = HNS / self.fps;
+        // Mostly "too late" rather than "too early": around the middle between two ticks it could be either, and
+        // going back and forth would lead nowhere.
+        let k = ((pts - base + interval / 4) as i128 * self.fps as i128).div_euclid(HNS as i128) as i64;
+        let late = pts - self.grid(base, k);
+        // At least one interval, or pictures would come too late for their tick.
+        self.saving_delay -= late / 8;
+        if self.saving_delay < interval {
+            self.saving_delay += interval;
+        } else if self.saving_delay > 2 * interval + interval / 8 {
+            self.saving_delay -= interval;
         }
     }
 
@@ -44,11 +75,12 @@ impl Pacer {
     pub fn peek(&mut self, now: i64) -> Option<i64> {
         let base = self.base?;
         let mut t = self.grid(base, self.k);
-        if now < t + self.delay {
+        let delay = self.delay();
+        if now < t + delay {
             return None;
         }
         if now > t + self.stall {
-            let due_k = (((now - self.delay - base) as i128 * self.fps as i128) / HNS as i128) as i64;
+            let due_k = (((now - delay - base) as i128 * self.fps as i128) / HNS as i128) as i64;
             if due_k > self.k {
                 self.skipped += (due_k - self.k) as u64;
                 self.k = due_k;
@@ -74,7 +106,7 @@ impl Pacer {
     /// How long (100 ns units) until the next tick is due, for sleeping; None before the first frame.
     pub fn wait_hns(&self, now: i64) -> Option<i64> {
         let base = self.base?;
-        let due = self.grid(base, self.k) + self.delay;
+        let due = self.grid(base, self.k) + self.delay();
         Some((due - now).max(0))
     }
 }
@@ -95,6 +127,9 @@ impl FrameClock {
     /// How long arrival times are used after timestamps were last seen to be too coarse.
     const COARSE: i64 = 10 * HNS;
 
+    /// Refreshes are announced a little ahead, but not by this much: that is one of a slower monitor.
+    const AHEAD: i64 = 6 * HNS / 1000;
+
     pub fn new(fps: u32) -> Self {
         FrameClock { tolerance: HNS / fps.max(1) as i64 / 4, stamp: (i64::MIN, 0), coarse_until: i64::MIN, last: i64::MIN }
     }
@@ -105,6 +140,9 @@ impl FrameClock {
         if stamp != self.stamp.0 {
             self.stamp = (stamp, now);
         } else if now - self.stamp.1 > self.tolerance {
+            self.coarse_until = now + Self::COARSE;
+        }
+        if stamp - now > Self::AHEAD {
             self.coarse_until = now + Self::COARSE;
         }
         // Timestamps are steadier than arrival times, so they are preferred.
@@ -141,6 +179,55 @@ impl Limiter {
     }
 }
 
+/// Decides when Windows may capture only what the clip needs (see `capture::Gate`). That is for games that
+/// run much faster than the clip. When the graphics card is too busy to capture in time, the clip is better
+/// off with every frame it can get.
+pub struct Saver {
+    fps: u32,
+    on: bool,
+    /// Beginning of the current second, frames that arrived and frames that had to be repeated in it.
+    second: (i64, u32, u32),
+    /// When it was switched on or, while it is off, may be again.
+    since: i64,
+    wait: i64,
+}
+
+impl Saver {
+    /// After it was switched on, the clock needs a moment to adapt.
+    const SETTLE: i64 = HNS;
+    const WAIT: i64 = 5 * HNS;
+    const LONGEST_WAIT: i64 = 160 * HNS;
+
+    pub fn new(fps: u32) -> Self {
+        Saver { fps, on: false, second: (0, 0, 0), since: i64::MIN, wait: Self::WAIT }
+    }
+
+    /// Call it for every frame of the clip: did it repeat the one before, and how many have arrived in all?
+    pub fn tick(&mut self, now: i64, repeated: bool, arrived: u32) -> bool {
+        let (began, before, ref mut repeats) = self.second;
+        // What is repeated while the clock still adapts says nothing.
+        if !self.on || now - self.since > Self::SETTLE {
+            *repeats += repeated as u32;
+        }
+        let repeats = *repeats;
+        if self.on && repeats >= 3 {
+            // It didn't work for long? Then wait longer before trying again.
+            self.wait = if now - self.since > 6 * self.wait { Self::WAIT } else { (self.wait * 2).min(Self::LONGEST_WAIT) };
+            self.on = false;
+            self.since = now + self.wait;
+            self.second = (now, arrived, 0);
+        } else if now - began >= HNS {
+            let rate = arrived.wrapping_sub(before) as i64 * HNS / (now - began);
+            if !self.on && now >= self.since && repeats == 0 && rate * 10 >= self.fps as i64 * 22 {
+                self.on = true;
+                self.since = now;
+            }
+            self.second = (now, arrived, 0);
+        }
+        self.on
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +244,84 @@ mod tests {
             assert!(t > last && t - stamp <= 1, "{t} instead of {stamp}");
             last = t;
         }
+    }
+
+    #[test]
+    fn stamps_far_in_the_future_are_those_of_a_slower_monitor() {
+        // one frame per tick of the clip, so no two share a timestamp of the 75 Hz monitor
+        let mut c = FrameClock::new(60);
+        let mut last = 0;
+        for n in 1..600i64 {
+            let now = n * 166_667;
+            let t = c.time((now / 133_333 + 1) * 133_333, now);
+            if n > 10 {
+                assert!((t - last - 166_667).abs() <= 1, "frame {n}");
+            }
+            last = t;
+        }
+    }
+
+    /// Windows takes its next picture `lag` after it got a buffer, as soon as the game shows a frame.
+    #[test]
+    fn saving_finds_the_right_moment_whatever_the_lag() {
+        for fps in [30u32, 60, 120] {
+            let interval = HNS / fps as i64;
+            for lag in (0..40).map(|n| n * interval / 20) {
+                let game = 33_333; // 300 fps
+                let mut p = Pacer::new(fps);
+                p.on_frame(0);
+                p.set_saving(true);
+                let (mut now, mut frames, mut off) = (0, 0, 0);
+                while frames < 300 {
+                    now += p.wait_hns(now).unwrap();
+                    while p.peek(now).is_some() {
+                        let shown = ((now + lag) / game + 1) * game;
+                        p.follow(shown);
+                        frames += 1;
+                        let k = (shown + interval / 2) / interval;
+                        if frames > 100 {
+                            off = off.max((shown - p.time_of(k)).abs());
+                        }
+                        p.advance();
+                    }
+                }
+                assert!(off < game, "{fps} fps, lag {lag}: {off} off");
+            }
+        }
+    }
+
+    #[test]
+    fn capturing_is_saved_only_where_it_works() {
+        let interval = HNS / 60;
+        // (frames per second of the game, repeats per second while saving) for so many seconds
+        let run = |s: &mut Saver, from: i64, seconds: i64, game: u32, bad: i64| {
+            let mut on = 0;
+            for n in from * 60..(from + seconds) * 60 {
+                let repeated = on > 0 && bad > 0 && n % (60 / bad) == 0;
+                on += s.tick(n * interval, repeated, (n * game as i64 / 60) as u32) as i64;
+            }
+            on as f64 / (seconds * 60) as f64
+        };
+        assert_eq!(run(&mut Saver::new(60), 0, 60, 60, 0), 0.0, "nothing to save");
+        assert_eq!(run(&mut Saver::new(60), 0, 60, 120, 0), 0.0, "not worth it");
+        assert!(run(&mut Saver::new(60), 0, 60, 300, 0) > 0.95);
+        let mut s = Saver::new(60);
+        assert!(run(&mut s, 0, 300, 300, 6) < 0.05, "gives up, and tries less and less often");
+        assert!(run(&mut s, 300, 600, 300, 0) > 0.7, "but not for good");
+    }
+
+    #[test]
+    fn repeats_while_the_clock_adapts_are_forgiven() {
+        let interval = HNS / 60;
+        let (mut s, mut began, mut on) = (Saver::new(60), None, 0);
+        for n in 0..60 * 60 {
+            let bad = began.is_some_and(|b| n - b < 40);
+            if s.tick(n * interval, bad, (n * 4) as u32) {
+                began.get_or_insert(n);
+                on += 1;
+            }
+        }
+        assert!(on > 58 * 60, "{on}");
     }
 
     #[test]

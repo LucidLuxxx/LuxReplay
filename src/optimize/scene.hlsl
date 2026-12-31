@@ -9,10 +9,29 @@ cbuffer Frame : register(b0) {
     uint fps;
     float inset;    // in `digits`: where the 0 begins
     float strip;    // and the width of it all
-    float unused;
+    float dark;     // 1 = black, except for text
+    float paused;   // 1 = shows the pause symbol
+    float3 unused;
 };
 Texture2D words : register(t0);
 Texture2D digits : register(t1); // "0123456789 FPS"
+
+// Distance to the edge of a box with round corners, in pixels; negative inside.
+float rounded(float2 p, float2 center, float2 half_size, float radius) {
+    float2 d = abs(p - center) - half_size + radius;
+    return length(max(d, 0)) + min(max(d.x, d.y), 0) - radius;
+}
+
+// The background of the text: dark glass with a soft shadow and a thin, light edge.
+float3 glass(float3 col, float d) {
+    col *= 1 - 0.35 * exp(-max(d, 0) * 0.12);
+    col = lerp(col, float3(0.035, 0.045, 0.075), 0.8 * saturate(0.5 - d));
+    return lerp(col, 1, 0.16 * saturate(1 - abs(d + 1)));
+}
+
+float3 panel(float3 col, float2 p, float4 box) {
+    return glass(col, rounded(p, box.xy + box.zw / 2, box.zw / 2, size.y * 0.016));
+}
 
 float4 vs_main(uint id : SV_VertexID) : SV_Position {
     return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0, 1);
@@ -137,14 +156,30 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
     col *= 1 - 0.18 * dot(uv, uv) * 0.5;
     col = pow(saturate(col / (1 + col * 0.35)), 0.8);
 
-    float2 t = pos.xy - text.xy;
-    if (all(t >= 0) && all(t < text.zw)) {
-        col = lerp(col * 0.3, 1, words.Load(int3(t, 0)).g);
+    col *= 1 - dark;
+
+    if (paused > 0) {
+        float2 p = pos.xy - size / 2;
+        float r = size.y * 0.13;
+        col = glass(col * 0.45, length(p) - r);
+        float bar = rounded(float2(abs(p.x), p.y), float2(0.24, 0) * r, float2(0.1, 0.36) * r, 0.05 * r);
+        col = lerp(col, 0.96, saturate(0.5 - bar));
+    }
+    if (text.z > 0) {
+        float2 t = pos.xy - text.xy;
+        col = panel(col, pos.xy, text);
+        if (all(t >= 0) && all(t < text.zw)) {
+            col = lerp(col, 1, words.Load(int3(t, 0)).g);
+        }
     }
     float2 m = pos.xy - meter.xy;
     uint count = fps >= 1000 ? 4 : fps >= 100 ? 3 : fps >= 10 ? 2 : 1;
     float number = count * meter.z, after = inset + 10 * meter.z; // width of the number; where " FPS" begins
-    if (m.x >= -inset && m.x < number + strip - after && m.y >= 0 && m.y < meter.w) {
+    float right = number + strip - after;
+    if (fps > 0) {
+        col = panel(col, pos.xy, float4(meter.x - inset, meter.y, inset + right, meter.w));
+    }
+    if (fps > 0 && m.x >= -inset && m.x < right && m.y >= 0 && m.y < meter.w) {
         float from = 0;
         if (m.x >= number) {
             from = after + m.x - number;
@@ -153,7 +188,7 @@ float4 ps_main(float4 pos : SV_Position) : SV_Target {
             [loop] for (uint n = place + 1; n < count; n++) digit /= 10;
             from = inset + (digit % 10) * meter.z + m.x - place * meter.z;
         }
-        col = lerp(col * 0.3, float3(0.45, 1, 0.55), digits.Load(int3(from, m.y, 0)).g);
+        col = lerp(col, 1, digits.Load(int3(from, m.y, 0)).g * (m.x >= number ? 0.6 : 1));
     }
     return float4(col, 1);
 }

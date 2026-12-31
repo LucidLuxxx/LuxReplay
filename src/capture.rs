@@ -4,12 +4,13 @@
 
 use crate::hdr::{ToneParams, HLSL};
 use crate::pacer::{FrameClock, Limiter};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use windows::core::{s, Error, IInspectable, Interface, Result, BOOL, PCSTR, PCWSTR};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{E_FAIL, HMODULE, RECT};
@@ -38,7 +39,68 @@ pub const SPARE_SLOTS: usize = 8;
 /// Above 60 fps more buffers bring no more frames. There they only made each frame wait 8 ms in the
 /// encoder instead of 0.1 (P1 without B-frames).
 fn capture_buffers(fps: u32) -> i32 {
+    // For `optimize::run::compare_buffers`.
+    if let Some(n) = std::env::var("LUXREPLAY_BUFFERS").ok().filter(|_| cfg!(debug_assertions)).and_then(|n| n.parse().ok()) {
+        return n;
+    }
     if fps > 60 { 3 } else { 6 }
+}
+
+/// Keeps Windows from capturing more than the clip needs. Windows copies the screen for every frame of a
+/// game as long as it has a free buffer. At 300 fps those copies cost the game more than converting and
+/// encoding a 60 fps clip together. So while `Saver` says so, used buffers are kept here, and only one is
+/// given back per frame of the clip: the game's next frame goes into it, the others aren't copied at all.
+pub struct Gate {
+    buffers: usize,
+    saving: AtomicBool,
+    /// Frames Windows delivered.
+    pub arrived: AtomicU32,
+    kept: Mutex<VecDeque<Direct3D11CaptureFrame>>,
+}
+
+// Capture frames are free-threaded.
+unsafe impl Send for Gate {}
+unsafe impl Sync for Gate {}
+
+impl Gate {
+    fn new(buffers: i32) -> Gate {
+        Gate { buffers: buffers as usize, saving: AtomicBool::new(false), arrived: AtomicU32::new(0), kept: Mutex::new(VecDeque::new()) }
+    }
+
+    fn saving(&self) -> bool {
+        self.saving.load(Ordering::Relaxed)
+    }
+
+    /// Called once per frame of the clip. The buffer kept longest goes first: the graphics card is surely done
+    /// with it. Under load it takes Windows a while to fill one, so a second or third may be on its way.
+    pub fn tick(&self, saving: bool) {
+        self.saving.store(saving, Ordering::Relaxed);
+        let mut kept = self.kept.lock().unwrap();
+        if !saving {
+            Self::give_back(kept.drain(..));
+        } else if kept.len() > self.buffers / 2 {
+            Self::give_back(kept.pop_front());
+        }
+    }
+
+    /// The frame has been used.
+    fn done(&self, frame: Direct3D11CaptureFrame) {
+        if self.saving() {
+            self.kept.lock().unwrap().push_back(frame);
+        } else {
+            let _ = frame.Close();
+        }
+    }
+
+    fn clear(&self) {
+        Self::give_back(self.kept.lock().unwrap().drain(..));
+    }
+
+    fn give_back(frames: impl IntoIterator<Item = Direct3D11CaptureFrame>) {
+        for f in frames {
+            let _ = f.Close();
+        }
+    }
 }
 
 /// Where frames go, for the debug log and the debug terminal (a few relaxed atomic adds per frame).
@@ -54,6 +116,9 @@ pub struct Stats {
     pub superseded: std::sync::atomic::AtomicU64,
     /// Output frames that re-used the previous capture because the screen hadn't changed.
     pub duplicated: std::sync::atomic::AtomicU64,
+    /// Microseconds from the time a frame was shown until Windows delivered it, in total: long when the
+    /// graphics card is too busy.
+    pub late_us: std::sync::atomic::AtomicU64,
     /// The rest is only kept up to date while a debug terminal is open.
     pub encoded: std::sync::atomic::AtomicU64,
     pub encoded_bytes: std::sync::atomic::AtomicU64,
@@ -148,8 +213,17 @@ fn gdi_number(name: &[u16; 32]) -> u32 {
     s.rfind("DISPLAY").and_then(|i| s[i + 7..].parse().ok()).unwrap_or(u32::MAX)
 }
 
+/// The GDI name of a monitor; `index` as in `Config::monitor`.
+pub fn monitor_device(index: u32) -> Option<[u16; 32]> {
+    let mons = list_monitors().ok().filter(|m| !m.is_empty())?;
+    Some(pick_monitor(&mons, index).device_name)
+}
+
 fn list_monitors() -> Result<Vec<MonInfo>> {
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+    monitors_of(&unsafe { CreateDXGIFactory1()? })
+}
+
+fn monitors_of(factory: &IDXGIFactory1) -> Result<Vec<MonInfo>> {
     let mut out = Vec::new();
     let mut i = 0;
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
@@ -319,16 +393,35 @@ fn output_is_hdr(output: &IDXGIOutput) -> bool {
     unsafe { o6.GetDesc1() }.map(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020).unwrap_or(false)
 }
 
-/// Cheap check used to notice HDR being switched on/off (Win+Alt+B) while recording.
-pub fn monitor_is_hdr(index: u32) -> bool {
-    match list_monitors() {
-        Ok(m) if !m.is_empty() => output_is_hdr(&pick_monitor(&m, index).output),
-        _ => false,
+/// Notices HDR being switched on/off (Win+Alt+B) while recording. Going through all graphics cards and
+/// monitors is slow and holds locks a game may need, so it is only done again when Windows says that
+/// something has changed.
+#[derive(Default)]
+pub struct HdrWatch {
+    /// The factory knows about changes since it was made; for which monitor, and the answer.
+    known: Option<(IDXGIFactory1, u32, bool)>,
+}
+
+impl HdrWatch {
+    pub fn is_hdr(&mut self, index: u32) -> bool {
+        if let Some((factory, i, hdr)) = &self.known {
+            if *i == index && unsafe { factory.IsCurrent() }.as_bool() {
+                return *hdr;
+            }
+        }
+        self.known = None;
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return false };
+        let hdr = match monitors_of(&factory) {
+            Ok(m) if !m.is_empty() => output_is_hdr(&pick_monitor(&m, index).output),
+            _ => return false,
+        };
+        self.known = Some((factory, index, hdr));
+        hdr
     }
 }
 
 /// `index` 0 = primary monitor, 1.. = the monitors in DXGI order.
-pub fn open_source(index: u32, gpu_priority: crate::config::GpuPriority) -> Result<Source> {
+pub fn open_source(index: u32) -> Result<Source> {
     let mons = list_monitors()?;
     if mons.is_empty() {
         return Err(fail("no monitors found"));
@@ -358,44 +451,6 @@ pub fn open_source(index: u32, gpu_priority: crate::config::GpuPriority) -> Resu
     }
     let device = device.ok_or_else(|| fail("no D3D11 device"))?;
     let context = context.ok_or_else(|| fail("no D3D11 context"))?;
-    // Set the GPU thread priority for this D3D device. The process-wide D3DKMT scheduling class
-    // is applied independently by the always-running app.
-    if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
-        let set_result = unsafe { dxgi.SetGPUThreadPriority(gpu_priority.dxgi_value()) };
-        let actual = unsafe { dxgi.GetGPUThreadPriority() };
-        match (set_result, actual) {
-            (Ok(()), Ok(value)) if value == gpu_priority.dxgi_value() => {
-                crate::log!(
-                    "GPU device thread priority: requested {:?} ({}); SetGPUThreadPriority succeeded; DXGI reports {}",
-                    gpu_priority,
-                    gpu_priority.dxgi_value(),
-                    value
-                );
-            }
-            (Ok(()), Ok(value)) => crate::log!(
-                "GPU device thread priority: requested {:?} ({}); setter succeeded, but DXGI reports {}",
-                gpu_priority,
-                gpu_priority.dxgi_value(),
-                value
-            ),
-            (Err(e), Ok(value)) => crate::log!(
-                "GPU device thread priority: requested {:?} ({}); setter failed: {}; DXGI reports {}",
-                gpu_priority,
-                gpu_priority.dxgi_value(),
-                e,
-                value
-            ),
-            (set_result, Err(read_error)) => crate::log!(
-                "GPU device thread priority: requested {:?} ({}); setter {}; DXGI readback failed: {}",
-                gpu_priority,
-                gpu_priority.dxgi_value(),
-                match set_result { Ok(()) => "succeeded".to_string(), Err(e) => format!("failed: {e}") },
-                read_error
-            ),
-        }
-    } else {
-        crate::log!("GPU device thread priority: couldn't query IDXGIDevice; no DXGI priority applied");
-    }
     // Required because the encoder and the capture callback share this device.
     let mt: ID3D11Multithread = context.cast()?;
     unsafe {
@@ -716,6 +771,7 @@ pub struct Capture {
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     token: i64,
+    pub gate: Arc<Gate>,
     /// Set when HDR conversion could not be set up and capture fell back to plain 8-bit.
     pub warning: Option<String>,
 }
@@ -762,6 +818,8 @@ impl Capture {
         let nv12_cb = nv12;
         let dev_cb = SendCom(winrt_dev.clone());
         let gpu_cb = SendCom(src.gpu.clone());
+        let gate = Arc::new(Gate::new(buffers));
+        let gate_cb = gate.clone();
         let state = SendCom(std::sync::Mutex::new(CbState { conv, tm, clock: FrameClock::new(fps), limiter: Limiter::new(fps), last_size: size }));
         let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |sender, _| {
             let Some(pool) = sender.as_ref() else { return Ok(()) };
@@ -771,25 +829,28 @@ impl Capture {
             }
             let frame = pool.TryGetNextFrame()?;
             stats.arrived.fetch_add(1, Ordering::Relaxed);
+            gate_cb.arrived.fetch_add(1, Ordering::Relaxed);
             let stamp = frame.SystemRelativeTime()?.duration;
             let arrived = crate::audio::now_hns();
+            stats.late_us.fetch_add((arrived - stamp).max(0) as u64 / 10, Ordering::Relaxed);
             let mut guard = state.get().lock().unwrap();
             let st = &mut *guard;
 
             let pts = st.clock.time(stamp, arrived);
-            if !st.limiter.accept(pts) {
-                let _ = frame.Close();
+            if !st.limiter.accept(pts) && !gate_cb.saving() {
+                gate_cb.done(frame);
                 return Ok(());
             }
             let Some(slot) = nv12_cb.acquire() else {
                 stats.dropped_busy.fetch_add(1, Ordering::Relaxed);
-                let _ = frame.Close();
+                gate_cb.done(frame);
                 return Ok(());
             };
 
             let cs = frame.ContentSize()?;
             if cs.Width != st.last_size.Width || cs.Height != st.last_size.Height {
                 st.last_size = cs;
+                gate_cb.clear();
                 pool.Recreate(dev_cb.get(), fmt, buffers, cs)?;
             }
 
@@ -802,7 +863,7 @@ impl Capture {
                 }
                 None => st.conv.blt(&tex, slot.view())?,
             }
-            let _ = frame.Close();
+            gate_cb.done(frame);
 
             if tx.try_send(FrameJob { slot, pts }).is_err() {
                 stats.dropped_busy.fetch_add(1, Ordering::Relaxed);
@@ -816,14 +877,17 @@ impl Capture {
         let session = frame_pool.CreateCaptureSession(&src.item)?;
         let _ = session.SetIsCursorCaptureEnabled(cursor);
         let _ = session.SetIsBorderRequired(false); // Windows 11: no yellow capture border
-        let _ = session.SetMinUpdateInterval(TimeSpan { duration: 10_000 });
+        // Without this Windows delivers at most 60 fps. It has to be (almost) zero: already with 1 ms, Windows left out
+        // every second frame of many games, 47 instead of 93 per second for example, and the clip stuttered.
+        let _ = session.SetMinUpdateInterval(TimeSpan { duration: 1 });
         session.StartCapture()?;
-        Ok(Capture { session, pool: frame_pool, token, warning })
+        Ok(Capture { session, pool: frame_pool, token, gate, warning })
     }
 
     pub fn stop(self) {
         let _ = self.pool.RemoveFrameArrived(self.token);
         let _ = self.session.Close();
+        self.gate.clear();
         let _ = self.pool.Close();
     }
 }

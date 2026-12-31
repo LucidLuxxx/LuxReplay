@@ -8,7 +8,7 @@ use crate::encoder::VideoEncoder;
 use crate::encopts::{AudioEncoder, EncoderSettings, RecordFormat};
 use crate::ffmpeg::CodecParams;
 use crate::mux;
-use crate::pacer::Pacer;
+use crate::pacer::{Pacer, Saver};
 use crate::ring::{AudioRing, Packet, VideoRing, HNS};
 use bytes::Bytes;
 use std::collections::VecDeque;
@@ -175,7 +175,7 @@ pub struct Pipeline {
 
 impl Pipeline {
     pub fn start(cfg: &Config) -> Result<Pipeline, String> {
-        let src = capture::open_source(cfg.monitor, cfg.gpu_priority).map_err(|e| format!("screen capture setup failed: {e}"))?;
+        let src = capture::open_source(cfg.monitor).map_err(|e| format!("screen capture setup failed: {e}"))?;
         let (w, h) = cfg.output_size(src.native.0, src.native.1);
         let (encoder, encoder_warning) = VideoEncoder::open_or_fallback(&src.gpu, w, h, cfg.fps, &cfg.encoder_settings())?;
         let summary = format!(
@@ -240,9 +240,10 @@ impl Pipeline {
 
         let enc = SendCom(encoder);
         let (sh, st, stt) = (shared.clone(), stop.clone(), stats.clone());
+        let gate = cap.gate.clone();
         let encode_thread = std::thread::Builder::new()
             .name("encode".into())
-            .spawn(move || encode_loop(enc, rx, sh, st, stt))
+            .spawn(move || encode_loop(enc, rx, sh, st, stt, gate))
             .map_err(|e| e.to_string())?;
         let audio_thread = cfg.capture_audio.then(|| audio::spawn(shared.clone(), stop.clone()));
 
@@ -283,6 +284,7 @@ impl Pipeline {
             fps: sh.fps,
             hardware: self.running.used.encoder.is_hardware(),
             arrived: get(&s.arrived),
+            late_us: get(&s.late_us),
             kept: get(&s.kept),
             dropped: get(&s.dropped_busy),
             superseded: get(&s.superseded),
@@ -467,6 +469,7 @@ fn encode_loop(
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     stats: Arc<Stats>,
+    gate: Arc<capture::Gate>,
 ) {
     let thread_priority = unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -493,6 +496,8 @@ fn encode_loop(
     let mut pacer = Pacer::new(shared.fps);
     let sleeper = Sleeper::new();
     let mut last_frame: Option<FrameJob> = None;
+    let mut saver = Saver::new(shared.fps);
+    let mut saving = false;
     let mut last_fed_src: i64 = i64::MIN; // capture time of the frame used for the previous tick
 
     'run: loop {
@@ -511,6 +516,7 @@ fn encode_loop(
         }
         for j in incoming.drain(..) {
             pacer.on_frame(j.pts);
+            pacer.follow(j.pts);
             pending.push_back(j);
         }
 
@@ -540,6 +546,14 @@ fn encode_loop(
                     last_frame.as_ref().unwrap()
                 }
             };
+            let repeated = job.pts == last_fed_src;
+            let save = saver.tick(now, repeated, gate.arrived.load(Ordering::Relaxed));
+            if save != saving {
+                saving = save;
+                pacer.set_saving(save);
+                crate::log!("now capturing {}", if save { "only the frames the clip needs" } else { "every frame" });
+            }
+            gate.tick(save);
             // Reading the clock and counting is only worth it while a debug terminal is open.
             let live = crate::logger::live();
             let started = live.then(Instant::now);
@@ -570,7 +584,7 @@ fn encode_loop(
                 stats.encoded.store(frames_out, Ordering::Relaxed);
                 stats.skipped.store(pacer.skipped, Ordering::Relaxed);
             }
-            if job.pts == last_fed_src {
+            if repeated {
                 stats.duplicated.fetch_add(1, Ordering::Relaxed);
             }
             last_fed_src = job.pts;

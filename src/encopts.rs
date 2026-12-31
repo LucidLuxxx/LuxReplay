@@ -566,38 +566,43 @@ fn has(list: &[Choice], v: &str) -> bool {
 }
 
 impl EncoderSettings {
-    /// The settings recommended for an encoder; for NVENC H.264 these are LuxReplay's defaults.
+    /// LuxReplay's recommended default settings: every encoder has its own (as of 2026-12-31).
     ///
-    /// NVENC aims for a quality but with a ceiling: at a constant QP, a busy scene easily takes twice
-    /// the bitrate, and the replay buffer is RAM. The quality numbers were chosen by comparing SSIM and
-    /// size with constant QP 22. AMF and Quick Sync stay on constant QP, which every generation of
-    /// those GPUs supports.
+    /// H.264 and x264: OBS's guide, https://obsproject.com/kb/advanced-recording-settings-guide, with 20 out of its range
+    /// of 16 to 23.
+    /// HEVC and AV1 on graphics cards: the guide says nothing about them, so what OBS itself does with them in its source
+    /// (frontend/utility/SimpleOutput.cpp for the rate control, and each encoder's own defaults for the rest).
+    /// SVT-AV1 and AOM: speed 8, as in OBS. OBS only streams with them, so the quality is the usual advice for files,
+    /// https://trac.ffmpeg.org/wiki/Encode/AV1.
     pub fn defaults(encoder: Enc) -> EncoderSettings {
-        let s = |v: &str| v.to_string();
-        let (rate_control, quality, preset, tuning, b_frames) = match encoder.family() {
-            Family::Nvenc => (RateControl::Cqvbr, if encoder == Enc::NvencH264 { 20 } else { 22 }, "p5", "hq", 2),
-            Family::Amf => (RateControl::Cqp, 22, "balanced", "", 0),
-            Family::Qsv => (RateControl::Cqp, 22, "medium", "", 2),
-            Family::X264 => (RateControl::Crf, 22, "veryfast", "none", 2),
-            Family::Svt => (RateControl::Crf, 32, "10", "", 0),
-            Family::Aom => (RateControl::Crf, 32, "8", "", 0),
+        // Rate control, quality, preset, tuning, profile, adaptive quantization, B-frames
+        let (rate_control, quality, preset, tuning, profile, adaptive_quantization, b_frames) = match encoder {
+            Enc::NvencH264 => (RateControl::Cqp, 20, "p5", "hq", "high", true, 2),
+            Enc::NvencHevc => (RateControl::Cqp, 20, "p5", "hq", "main", true, 2),
+            Enc::NvencAv1 => (RateControl::Cqp, 20, "p5", "hq", "", true, 2),
+            Enc::AmfH264 => (RateControl::Cqp, 20, "quality", "", "high", true, 0),
+            Enc::AmfHevc | Enc::AmfAv1 => (RateControl::Cqp, 20, "quality", "", "", true, 0),
+            // Quick Sync's quality mode, ICQ, which its AV1 encoder doesn't have.
+            Enc::QsvH264 => (RateControl::Cqvbr, 20, "medium", "", "high", true, 3),
+            Enc::QsvHevc => (RateControl::Cqvbr, 20, "medium", "", "", true, 3),
+            Enc::QsvAv1 => (RateControl::Cqp, 20, "medium", "", "", true, 3),
+            Enc::X264 => (RateControl::Crf, 20, "veryfast", "none", "high", true, 2),
+            Enc::SvtAv1 | Enc::AomAv1 => (RateControl::Crf, 30, "8", "", "", true, 0),
         };
-        // The AV1 scale runs to 63 instead of 51.
-        let quality = if encoder.is_hardware() && encoder.codec() == VideoCodec::Av1 { 28 } else { quality };
         EncoderSettings {
             encoder,
             rate_control,
             bitrate_kbps: 25_000,
             max_bitrate_kbps: 60_000,
-            cqp: quality.max(22),
+            cqp: quality,
             target_quality: quality,
             keyint_sec: 2,
-            preset: s(preset),
-            tuning: s(tuning),
-            multipass: s("qres"),
-            profile: s(if encoder == Enc::X264 { "high" } else { encoder.profiles().first().map_or("", |p| p.0) }),
+            preset: preset.into(),
+            tuning: tuning.into(),
+            multipass: "qres".into(),
+            profile: profile.into(),
             lookahead: false,
-            adaptive_quantization: true,
+            adaptive_quantization,
             b_frames,
             custom: String::new(),
             spatial_aq_only: false,
@@ -615,7 +620,7 @@ impl EncoderSettings {
 
     /// Change the encoder and load the settings recommended for it, like OBS does. Values of the old
     /// encoder would often still be valid but no longer the best choice (HEVC's "Main" profile in
-    /// H.264, say). Only the bitrates and the keyframe interval carry over.
+    /// H.264, say). Only the bitrates carry over; `defaults_for` has some that suit the clips.
     pub fn switch_encoder(&mut self, encoder: Enc) {
         if encoder == self.encoder {
             return;
@@ -623,7 +628,6 @@ impl EncoderSettings {
         *self = EncoderSettings {
             bitrate_kbps: self.bitrate_kbps,
             max_bitrate_kbps: self.max_bitrate_kbps,
-            keyint_sec: self.keyint_sec,
             ..EncoderSettings::defaults(encoder)
         };
     }
@@ -725,9 +729,17 @@ impl EncoderSettings {
             return 1; // copied right away
         }
         let b = self.effective_b_frames() as usize;
-        let mut n = ((b + 1) * 4).max(4);
+        // (Two more for the one frame that P6 and P7 of H.264 look ahead; see `options`.)
+        let mut n = (b + 1) * 4 + 2;
         if self.lookahead || self.tuning == "uhq" {
             n = n.max(LOOKAHEAD_FRAMES + b + 6);
+        }
+        if self.tuning == "uhq" && !self.lookahead {
+            n = n.max(36); // its own look-ahead
+        }
+        let own = self.parse_custom().unwrap_or_default().into_iter().rev().find(|(k, _)| k == "rc-lookahead").and_then(|(_, v)| v.parse::<usize>().ok());
+        if let Some(frames) = own {
+            n = n.max(frames.min(64) + b + 8);
         }
         if self.encoder.family() == Family::Amf {
             n = n.max(16);
@@ -799,6 +811,9 @@ impl EncoderSettings {
                 }
                 if f.lookahead && self.lookahead {
                     o.push(("rc-lookahead", LOOKAHEAD_FRAMES.to_string()));
+                } else if e == Enc::NvencH264 && matches!(self.preset.as_str(), "p6" | "p7") {
+                    // These presets look 12 and 24 frames ahead by themselves. One is as good as none.
+                    o.push(("rc-lookahead", "1".into()));
                 }
                 if f.adaptive_quantization && self.adaptive_quantization {
                     o.push(("spatial-aq", "1".into()));
@@ -932,7 +947,7 @@ impl EncoderSettings {
     }
 }
 
-const LOOKAHEAD_FRAMES: usize = 8;
+pub const LOOKAHEAD_FRAMES: usize = 8;
 
 #[cfg(test)]
 mod tests {
@@ -944,17 +959,43 @@ mod tests {
     }
 
     #[test]
-    fn default_encoder_settings_aim_for_quality_with_a_ceiling() {
+    fn every_encoder_has_its_own_recommended_settings() {
         let s = EncoderSettings::defaults(Enc::NvencH264);
-        assert_eq!(s.rate_control, RateControl::Cqvbr);
-        assert_eq!((s.target_quality, s.cqp, s.keyint_sec, s.b_frames), (20, 22, 2, 2));
+        assert_eq!(s.rate_control, RateControl::Cqp);
+        assert_eq!((s.target_quality, s.cqp, s.keyint_sec, s.b_frames), (20, 20, 2, 2));
         assert_eq!((s.preset.as_str(), s.tuning.as_str(), s.multipass.as_str(), s.profile.as_str()), ("p5", "hq", "qres", "high"));
         assert!(!s.lookahead && s.adaptive_quantization && s.custom.is_empty());
-        assert_eq!(opt(&s, "cq").as_deref(), Some("20"));
-        assert_eq!(opt(&s, "rc").as_deref(), Some("vbr"));
-        assert_eq!(opt(&s, "maxrate").as_deref(), Some("60000000"));
+        assert_eq!(opt(&s, "rc").as_deref(), Some("constqp"));
+        assert_eq!(opt(&s, "qp").as_deref(), Some("20"));
         assert_eq!(opt(&s, "g").as_deref(), Some("120"));
-        assert_eq!(opt(&s, "b").as_deref(), Some("0")); // no average, or it would win over the quality
+        // aiming for a quality with a ceiling
+        let q = EncoderSettings { rate_control: RateControl::Cqvbr, ..s.clone() };
+        assert_eq!((opt(&q, "cq").as_deref(), opt(&q, "rc").as_deref()), (Some("20"), Some("vbr")));
+        assert_eq!(opt(&q, "maxrate").as_deref(), Some("60000000"));
+        assert_eq!(opt(&q, "b").as_deref(), Some("0")); // no average, or it would win over the quality
+        let of = |e| {
+            let d = EncoderSettings::defaults(e);
+            (d.rate_control, d.cqp, d.target_quality, d.preset, d.profile, d.keyint_sec)
+        };
+        let high = || "high".to_string();
+        assert_eq!(of(Enc::X264), (RateControl::Crf, 20, 20, "veryfast".into(), high(), 2));
+        assert_eq!(of(Enc::AmfH264), (RateControl::Cqp, 20, 20, "quality".into(), high(), 2));
+        assert_eq!(of(Enc::QsvH264), (RateControl::Cqvbr, 20, 20, "medium".into(), high(), 2));
+        assert_eq!((EncoderSettings::defaults(Enc::AmfH264).b_frames, EncoderSettings::defaults(Enc::QsvH264).b_frames), (0, 3));
+        // OBS treats HEVC and AV1 like H.264, but with their own profile.
+        for e in [Enc::NvencHevc, Enc::NvencAv1] {
+            let d = EncoderSettings::defaults(e);
+            assert_eq!(EncoderSettings { encoder: s.encoder, profile: s.profile.clone(), ..d.clone() }, s);
+        }
+        assert_eq!(opt(&EncoderSettings::defaults(Enc::NvencHevc), "profile").as_deref(), Some("main"));
+        assert_eq!(opt(&EncoderSettings::defaults(Enc::NvencAv1), "qp").as_deref(), Some("80"), "20 on the scale of AV1");
+        for e in [Enc::AmfHevc, Enc::AmfAv1] {
+            assert_eq!(of(e), (RateControl::Cqp, 20, 20, "quality".into(), String::new(), 2));
+        }
+        assert_eq!((of(Enc::QsvHevc).0, of(Enc::QsvAv1).0), (RateControl::Cqvbr, RateControl::Cqp));
+        for e in [Enc::SvtAv1, Enc::AomAv1] {
+            assert_eq!(of(e), (RateControl::Crf, 30, 30, "8".into(), String::new(), 2));
+        }
         assert_eq!(s.safe_variant().rate_control, RateControl::Cqp);
     }
 
@@ -994,7 +1035,8 @@ mod tests {
                 let mut clean = s.clone();
                 clean.sanitize();
                 assert_eq!(s, clean, "{from:?} -> {to:?}");
-                assert_eq!((s.encoder, s.bitrate_kbps, s.keyint_sec), (to, 12_345, 4));
+                assert_eq!((s.encoder, s.bitrate_kbps), (to, 12_345));
+                assert!(from == to || EncoderSettings { bitrate_kbps: 25_000, ..s.clone() } == EncoderSettings::defaults(to));
             }
         }
         // there and back again: each encoder gets its own best profile and settings

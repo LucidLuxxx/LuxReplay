@@ -1,17 +1,23 @@
 //! "Optimize for this PC": finds the best recording settings by trying them out.
 //!
 //! Three processes take part. The Settings window asks a few questions and starts the conductor
-//! (`--benchmark`, run.rs), which records with the same code and priorities as the always-running recorder.
+//! (`--benchmark`, run.rs), which records with the same code as the always-running recorder.
 //! That one stands aside meanwhile. The conductor starts a self-playing mini game (`--benchmark-scene`,
 //! scene.rs) to record, and measures how both of them do. What to try and what the figures mean is
-//! decided in plan.rs. Settings then shows the result; nothing changes until the user accepts it.
+//! decided in search.rs. Settings then shows the result; nothing changes until the user accepts it.
 //!
 //! Each process watches the pipe to the one that started it, so none is ever left behind.
 
+mod findings;
+mod knowledge;
+pub(crate) mod looks;
 pub mod page;
 pub mod plan;
 pub mod run;
 pub mod scene;
+mod search;
+mod sensors;
+pub mod study;
 
 use crate::config::{config_dir, Config};
 use plan::{Answers, Outcome};

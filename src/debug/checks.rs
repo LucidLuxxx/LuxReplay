@@ -2,7 +2,7 @@
 //! running recorder, the encoder and Windows report back, not with what was asked for.
 
 use super::link::{Change, Check, Rates, Rec, Verdict};
-use crate::config::{Config, CpuPriority, GpuPriority};
+use crate::config::Config;
 use crate::encopts::{fields, AudioEncoder, EncoderSettings};
 use crate::pipeline::Running;
 use crate::util::fmt_mmss;
@@ -49,7 +49,7 @@ const NAMES: [(&str, &str); 38] = [
     ("debug_log", "Log file"),
     ("mic_boost_percent", "Mic level"),
 ];
-const MORE_NAMES: [(&str, &str); 3] = [("cpu_priority", "CPU priority"), ("gpu_priority", "GPU priority"), ("show_tips", "Tips")];
+const MORE_NAMES: [(&str, &str); 1] = [("show_tips", "Tips")];
 
 fn name(key: &str) -> &str {
     NAMES.iter().chain(&MORE_NAMES).find(|(k, _)| *k == key).map_or(key, |(_, n)| n)
@@ -89,8 +89,6 @@ fn value(c: &Config, key: &str) -> String {
         "replay_seconds" => fmt_mmss(c.replay_seconds),
         "monitor" if c.monitor == 0 => "primary".into(),
         "mic_boost_percent" => format!("{} %", c.mic_boost_percent),
-        "cpu_priority" => c.cpu_priority.label().into(),
-        "gpu_priority" => c.gpu_priority.label().into(),
         _ => match table(c).get(key) {
             Some(toml::Value::Boolean(on)) => if *on { "on" } else { "off" }.into(),
             Some(toml::Value::String(s)) if s.is_empty() => "none".into(),
@@ -114,9 +112,6 @@ pub struct State<'a> {
     pub rates: Option<Rates>,
     /// Keys (in config.toml) of the hotkeys Windows didn't accept.
     pub refused_hotkeys: &'a [&'static str],
-    /// As reported by Windows.
-    pub cpu_priority: Option<CpuPriority>,
-    pub gpu_priority: Option<GpuPriority>,
 }
 
 /// One line per changed setting, and one about whether recording as a whole works.
@@ -162,7 +157,6 @@ fn recording(cfg: &Config, st: &State) -> Answer {
 fn check_one(key: &str, cfg: &Config, st: &State) -> Answer {
     // Settings that have nothing to do with a running recording.
     match key {
-        "cpu_priority" => return priority(st.cpu_priority.map(|p| (p == cfg.cpu_priority, p.label()))),
         "hotkey" | "pause_hotkey" | "debug_toggle_hotkey" => {
             let keys = value(cfg, key);
             return if keys == "none" { say(Good, "removed") } else { hotkey(&keys, !st.refused_hotkeys.contains(&key)) };
@@ -182,7 +176,6 @@ fn check_one(key: &str, cfg: &Config, st: &State) -> Answer {
         return if st.paused { say(Note, "will be used when you resume recording") } else { say(Problem, "saved, but recording isn't running") };
     };
     match key {
-        "gpu_priority" => priority(st.gpu_priority.map(|p| (p == cfg.gpu_priority, p.label()))),
         "resolution" | "monitor" => {
             let want = cfg.output_size(run.native.0, run.native.1);
             let text = format!("capturing {}x{}, recording {}x{}", run.native.0, run.native.1, run.size.0, run.size.1);
@@ -291,14 +284,6 @@ fn encoder(key: &str, cfg: &Config, run: &Running) -> Answer {
     say(Good, format!("the encoder accepted {wanted}"))
 }
 
-fn priority(reported: Option<(bool, &str)>) -> Answer {
-    match reported {
-        Some((true, now)) => say(Good, format!("Windows reports {now}")),
-        Some((false, now)) => say(Problem, format!("Windows didn't allow it and reports {now}")),
-        None => say(Note, "set, but Windows doesn't say what is in force"),
-    }
-}
-
 fn hotkey(keys: &str, ok: bool) -> Answer {
     if ok { say(Good, format!("{keys} is registered with Windows")) } else { say(Problem, format!("{keys} is used by another program")) }
 }
@@ -340,7 +325,7 @@ mod tests {
     }
 
     fn rates(encoded: f64) -> Option<Rates> {
-        Some(Rates { arrived: 60.0, dropped: 0.0, repeated: 0.0, skipped: 0.0, encoded, kbps: 20_000.0, encode_ms: Some(1.0) })
+        Some(Rates { arrived: 60.0, dropped: 0.0, repeated: 0.0, skipped: 0.0, encoded, kbps: 20_000.0, late_ms: None, encode_ms: Some(1.0) })
     }
 
     fn state<'a>(run: &'a Running, rec: &'a Rec) -> State<'a> {
@@ -350,8 +335,6 @@ mod tests {
             recording: Some((run, rec)),
             rates: rates(60.0),
             refused_hotkeys: &[],
-            cpu_priority: Some(CpuPriority::Normal),
-            gpu_priority: Some(GpuPriority::Normal),
         }
     }
 
@@ -409,8 +392,6 @@ mod tests {
         assert_eq!(verdict("debug_toggle_hotkey", &none, &st), Good, "none was set, so none was refused");
         let toggle = Config { debug_toggle_hotkey: "Alt+F7".into(), ..cfg.clone() };
         assert_eq!(verdict("debug_toggle_hotkey", &toggle, &st), Problem);
-        let high = Config { cpu_priority: CpuPriority::High, ..cfg.clone() };
-        assert_eq!(verdict("cpu_priority", &high, &st), Problem);
         let mic = Config { capture_mic: true, ..cfg.clone() };
         assert_eq!(verdict("capture_mic", &mic, &st), Problem);
 

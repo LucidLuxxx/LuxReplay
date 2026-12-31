@@ -204,7 +204,7 @@ mod tests {
         assert!(x.contains("<LogonTrigger>") && x.contains("<StateChange>SessionUnlock</StateChange>"));
         assert!(x.contains("<Command>C:\\Tools\\LuxReplay.exe</Command>"));
         assert!(x.contains("<Arguments>--autostart</Arguments>"));
-        assert!(x.contains("<Priority>4</Priority>")); // 4 = normal; LuxReplay applies its configured CPU priority after it starts
+        assert!(x.contains("<Priority>4</Priority>")); // 4 = normal; without it Windows starts programs below that
         assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>")); // default would kill it after 3 days
         assert!(x.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
         assert_eq!(x.matches("PC\\Lux").count(), 3); // logon trigger, unlock trigger, principal

@@ -1,10 +1,11 @@
 //! The always-running part: hidden window + tray icon + global hotkey. It never loads any GUI
 //! toolkit; "Settings" launches this same exe with --settings in its own short-lived process.
 
-use crate::config::{Config, CpuPriority, GpuPriority};
+use crate::config::Config;
 use crate::debug::{checks, link, terminal};
 use crate::hotkey;
 use crate::pipeline::Pipeline;
+use crate::settings::Start;
 use crate::util;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,18 +14,10 @@ use windows::core::{w, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, OpenProcess, ResetEvent, SetEvent, WaitForSingleObject, GetPriorityClass, ProcessPowerThrottling, SetPriorityClass,
-    SetProcessInformation, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
-    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, PROCESS_SYNCHRONIZE,
+    CreateEventW, CreateMutexW, GetCurrentProcess, OpenProcess, ResetEvent, SetEvent, WaitForSingleObject, ProcessPowerThrottling,
+    SetProcessInformation, PROCESS_SYNCHRONIZE,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-};
-use windows::Wdk::Graphics::Direct3D::{
-    D3DKMTGetProcessSchedulingPriorityClass, D3DKMTSetProcessSchedulingPriorityClass,
-    D3DKMT_SCHEDULINGPRIORITYCLASS,
-    D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL, D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL,
-    D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH, D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE,
-    D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
@@ -52,6 +45,8 @@ const IDM_EXIT: usize = 1005;
 const IDM_DEBUG: usize = 1006;
 const IDM_RESET: usize = 1007;
 const IDM_OPTIMIZE: usize = 1008;
+const IDM_GAME_TEST: usize = 1009;
+const IDM_ANALYSIS: usize = 1010;
 
 struct State {
     cfg: Config,
@@ -64,6 +59,7 @@ struct State {
     /// Keys (in config.toml) of the hotkeys Windows didn't accept.
     refused_hotkeys: Vec<&'static str>,
     tick: u32,
+    hdr: crate::capture::HdrWatch,
     debug: DebugReports,
 }
 
@@ -205,11 +201,9 @@ pub fn hold_recorder() {
     crate::log!("the running recorder {}", if answer == 1 { "stands aside" } else { "could not be stopped and takes part in the measurements" });
 }
 
-/// Run this process like the recorder itself.
-pub fn use_recorder_priorities(cfg: &Config) {
+/// Run this process like the recorder itself: Windows must not slow it down to save power.
+pub fn run_like_the_recorder() {
     opt_out_of_power_throttling();
-    apply_priority(cfg.cpu_priority);
-    apply_gpu_priority(cfg.gpu_priority);
 }
 
 fn hold(hwnd: HWND, st: &mut State, pid: u32) -> bool {
@@ -291,8 +285,6 @@ fn report(hwnd: HWND, st: &mut State) {
             recording: st.pipeline.as_ref().map(|p| &p.running).zip(now.rec.as_ref()),
             rates,
             refused_hotkeys: &st.refused_hotkeys,
-            cpu_priority: cpu_priority_in_force(),
-            gpu_priority: gpu_priority_in_force(),
         };
         link::send(link::Msg::Checked { checks: checks::check(&keys, &st.cfg, &state) });
     }
@@ -314,17 +306,6 @@ fn report_changes(st: &mut State, new: &Config, restart: bool) {
         keys.extend(earlier.into_iter().filter(|k| !keys.contains(k)).collect::<Vec<_>>());
     }
     st.debug.pending = Some((keys, 4));
-}
-
-fn cpu_priority_in_force() -> Option<CpuPriority> {
-    let class = unsafe { GetPriorityClass(GetCurrentProcess()) };
-    CpuPriority::ALL.into_iter().find(|p| cpu_class(*p).0 == class)
-}
-
-fn gpu_priority_in_force() -> Option<GpuPriority> {
-    let mut class = D3DKMT_SCHEDULINGPRIORITYCLASS::default();
-    let status = unsafe { D3DKMTGetProcessSchedulingPriorityClass(GetCurrentProcess(), &mut class) };
-    GpuPriority::ALL.into_iter().find(|p| status.0 >= 0 && gpu_class(*p) == class)
 }
 
 /// Pause or resume recording (tray menu or pause hotkey). The state is remembered across restarts.
@@ -351,7 +332,7 @@ fn toggle_pause(hwnd: HWND, st: &mut State, from_hotkey: bool) {
 
 fn idle_tip(st: &State) -> String {
     if st.held_by.is_some() {
-        "LuxReplay - optimizing, not recording".to_string()
+        "LuxReplay - testing, not recording".to_string()
     } else if st.paused {
         "LuxReplay - paused".to_string()
     } else if let Some(e) = &st.last_error {
@@ -446,40 +427,6 @@ fn do_save(hwnd: HWND, st: &mut State) {
     }
 }
 
-fn cpu_class(p: CpuPriority) -> PROCESS_CREATION_FLAGS {
-    match p {
-        CpuPriority::Idle => IDLE_PRIORITY_CLASS,
-        CpuPriority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
-        CpuPriority::Normal => NORMAL_PRIORITY_CLASS,
-        CpuPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
-        CpuPriority::High => HIGH_PRIORITY_CLASS,
-    }
-}
-
-/// Apply the recorder process CPU priority live.
-fn apply_priority(p: CpuPriority) {
-    let class = cpu_class(p);
-    let set_result = unsafe { SetPriorityClass(GetCurrentProcess(), class) };
-    let actual = unsafe { GetPriorityClass(GetCurrentProcess()) };
-    let actual_name = match actual {
-        value if value == IDLE_PRIORITY_CLASS.0 => "Idle",
-        value if value == BELOW_NORMAL_PRIORITY_CLASS.0 => "Below Normal",
-        value if value == NORMAL_PRIORITY_CLASS.0 => "Normal",
-        value if value == ABOVE_NORMAL_PRIORITY_CLASS.0 => "Above Normal",
-        value if value == HIGH_PRIORITY_CLASS.0 => "High",
-        0 => "unavailable",
-        _ => "unknown",
-    };
-    match (set_result, actual) {
-        (Ok(()), value) if value == class.0 => {
-            crate::log!("CPU priority: requested {:?}; SetPriorityClass succeeded; Windows reports {}", p, actual_name);
-        }
-        (Ok(()), 0) => crate::log!("CPU priority: requested {:?}; SetPriorityClass succeeded, but GetPriorityClass failed", p),
-        (Ok(()), _) => crate::log!("CPU priority: requested {:?}; SetPriorityClass succeeded, but Windows reports {} (0x{:08X})", p, actual_name, actual),
-        (Err(e), _) => crate::log!("CPU priority: requested {:?}; SetPriorityClass failed: {}; Windows reports {} (0x{:08X})", p, e, actual_name, actual),
-    }
-}
-
 fn opt_out_of_power_throttling() {
     let state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -497,58 +444,6 @@ fn opt_out_of_power_throttling() {
     }
 }
 
-fn gpu_class(p: GpuPriority) -> D3DKMT_SCHEDULINGPRIORITYCLASS {
-    match p {
-        GpuPriority::Idle => D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE,
-        GpuPriority::BelowNormal => D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL,
-        GpuPriority::Normal => D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL,
-        GpuPriority::AboveNormal => D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL,
-        GpuPriority::High => D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH,
-    }
-}
-
-fn apply_gpu_priority(p: GpuPriority) {
-    let class = gpu_class(p);
-    let status = unsafe {
-        D3DKMTSetProcessSchedulingPriorityClass(GetCurrentProcess(), class)
-    };
-    if status.0 < 0 {
-        crate::log!(
-            "GPU process priority: requested {:?}; D3DKMT setter failed with NTSTATUS 0x{:08X} (often access denied without elevation)",
-            p,
-            status.0 as u32
-        );
-    } else {
-        let mut actual = D3DKMT_SCHEDULINGPRIORITYCLASS::default();
-        let read_status = unsafe {
-            D3DKMTGetProcessSchedulingPriorityClass(GetCurrentProcess(), &mut actual)
-        };
-        if read_status.0 < 0 {
-            crate::log!(
-                "GPU process priority: requested {:?}; setter succeeded; readback failed with NTSTATUS 0x{:08X}",
-                p,
-                read_status.0 as u32
-            );
-        } else {
-            let actual_name = match actual {
-                D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE => "Idle",
-                D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL => "Below Normal",
-                D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL => "Normal",
-                D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL => "Above Normal",
-                D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH => "High",
-                _ => "unknown",
-            };
-            crate::log!(
-                "GPU process priority: requested {:?}; D3DKMT setter succeeded; Windows reports {} ({}){}",
-                p,
-                actual_name,
-                actual.0,
-                if actual == class { "" } else { " (mismatch)" }
-            );
-        }
-    }
-}
-
 fn reload_config(hwnd: HWND, st: &mut State) {
     let new = Config::load();
     if new == st.cfg {
@@ -557,12 +452,6 @@ fn reload_config(hwnd: HWND, st: &mut State) {
     let restart = new.needs_restart(&st.cfg);
     if crate::logger::live() {
         report_changes(st, &new, restart);
-    }
-    if new.cpu_priority != st.cfg.cpu_priority {
-        apply_priority(new.cpu_priority);
-    }
-    if new.gpu_priority != st.cfg.gpu_priority {
-        apply_gpu_priority(new.gpu_priority);
     }
     st.cfg = new;
     let started = std::time::Instant::now();
@@ -725,6 +614,8 @@ unsafe fn show_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("Settings..."));
     let _ = AppendMenuW(menu, MF_STRING, IDM_OPTIMIZE, w!("Optimize for this PC..."));
+    let _ = AppendMenuW(menu, MF_STRING, IDM_GAME_TEST, w!("Test My Game..."));
+    let _ = AppendMenuW(menu, MF_STRING, IDM_ANALYSIS, w!("Analyze a report..."));
     let _ = AppendMenuW(menu, MF_STRING, IDM_FOLDER, w!("Open clips folder"));
     let _ = AppendMenuW(menu, MF_STRING, IDM_DEBUG, w!("Debug terminal..."));
     let _ = AppendMenuW(
@@ -749,8 +640,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_HOTKEY => {
             match wp.0 as i32 {
                 ID_DEBUG_TOGGLE_HOTKEY => {
-                    // Without a terminal, one key press is enough to open it and start.
-                    if !link::toggle_logging() {
+                    // A game test takes the key while it runs. Otherwise it is for the terminal, and without one, one key
+                    // press is enough to open it and start.
+                    if !crate::gametest::trigger() && !link::toggle_logging() {
                         launch_debug_terminal_logging();
                     }
                 }
@@ -820,7 +712,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // change, which needs a restart of the capture pipeline.
                     st.tick = st.tick.wrapping_add(1);
                     if st.tick % 2 == 0 && !st.paused {
-                        let flipped = st.pipeline.as_ref().map(|p| p.hdr() != crate::capture::monitor_is_hdr(st.cfg.monitor)).unwrap_or(false);
+                        let flipped = st.pipeline.as_ref().map(|p| p.hdr() != st.hdr.is_hdr(st.cfg.monitor)).unwrap_or(false);
                         if flipped {
                             stop_pipeline(st);
                             start_pipeline(hwnd, st);
@@ -857,7 +749,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }),
                 IDM_SETTINGS => launch_settings(None),
-                IDM_OPTIMIZE => launch_settings(Some(crate::settings::OPTIMIZE)),
+                IDM_OPTIMIZE => launch_settings(Some(Start::Optimize.arg())),
+                IDM_GAME_TEST => launch_settings(Some(Start::GameTest.arg())),
+                IDM_ANALYSIS => launch_settings(Some(Start::Analysis.arg())),
                 IDM_DEBUG => {
                     let _ = launch_debug_terminal();
                 }
@@ -951,8 +845,6 @@ pub fn run(autostart: bool) {
             let _ = ResetEvent(ev); // the handle stays open on purpose, that keeps the event alive
         }
         opt_out_of_power_throttling();
-        apply_priority(cfg.cpu_priority);
-        apply_gpu_priority(cfg.gpu_priority);
         tray_add(hwnd);
         let mut st = State {
             cfg_mtime: cfg_mtime(),
@@ -964,6 +856,7 @@ pub fn run(autostart: bool) {
             held_by: None,
             last_error: None,
             tick: 0,
+            hdr: Default::default(),
         };
         register_hotkeys(hwnd, &mut st);
         start_pipeline(hwnd, &mut st);

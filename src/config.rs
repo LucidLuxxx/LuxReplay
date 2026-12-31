@@ -52,84 +52,6 @@ impl Resolution {
     }
 }
 
-/// CPU priority class of the always-running recorder process (the Settings window is unaffected).
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "snake_case")]
-pub enum CpuPriority {
-    Idle,
-    BelowNormal,
-    Normal,
-    AboveNormal,
-    High,
-}
-
-impl CpuPriority {
-    pub const ALL: [CpuPriority; 5] = [
-        CpuPriority::Idle,
-        CpuPriority::BelowNormal,
-        CpuPriority::Normal,
-        CpuPriority::AboveNormal,
-        CpuPriority::High,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            CpuPriority::Idle => "Idle",
-            CpuPriority::BelowNormal => "Below normal",
-            CpuPriority::Normal => "Normal (default)",
-            CpuPriority::AboveNormal => "Above normal",
-            CpuPriority::High => "High",
-        }
-    }
-}
-
-/// GPU scheduling priority of the recorder's own (small) GPU jobs.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "snake_case")]
-pub enum GpuPriority {
-    /// Runs GPU work only after most other GPU work.
-    Idle,
-    /// Uses a lower GPU scheduling class than normal work.
-    BelowNormal,
-    /// Uses the ordinary GPU scheduling class.
-    Normal,
-    /// Uses a higher GPU scheduling class than normal work.
-    AboveNormal,
-    /// Jump ahead of the game's GPU work so frames are never late.
-    High,
-}
-
-impl GpuPriority {
-    pub const ALL: [GpuPriority; 5] = [
-        GpuPriority::Idle,
-        GpuPriority::BelowNormal,
-        GpuPriority::Normal,
-        GpuPriority::AboveNormal,
-        GpuPriority::High,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            GpuPriority::Idle => "Idle",
-            GpuPriority::BelowNormal => "Below normal",
-            GpuPriority::Normal => "Normal (default)",
-            GpuPriority::AboveNormal => "Above normal",
-            GpuPriority::High => "High",
-        }
-    }
-
-    /// Value for IDXGIDevice::SetGPUThreadPriority (range -7..=7, 0 = default).
-    pub fn dxgi_value(self) -> i32 {
-        match self {
-            GpuPriority::Idle => -7,
-            GpuPriority::BelowNormal => -3,
-            GpuPriority::Normal => 0,
-            GpuPriority::AboveNormal => 3,
-            GpuPriority::High => 7,
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Config {
@@ -195,12 +117,6 @@ pub struct Config {
     /// Microphone level in the clips, in percent (100 = exactly what Windows delivers). Only the
     /// recording is affected, not Windows' mic volume and so not what Discord etc. hear. 0..=400.
     pub mic_boost_percent: u32,
-    /// CPU process priority: idle, below_normal, normal (default), above_normal, or high.
-    /// Applied live.
-    pub cpu_priority: CpuPriority,
-    /// GPU scheduling priority: idle, below_normal, normal (default), above_normal, or high.
-    /// Needs a capture restart.
-    pub gpu_priority: GpuPriority,
     /// Settings explains a change and suggests what goes well with it.
     pub show_tips: bool,
 }
@@ -270,8 +186,6 @@ impl Default for Config {
             hdr_paper_white_nits: 0,
             debug_log: false,
             mic_boost_percent: 100,
-            cpu_priority: CpuPriority::Normal,
-            gpu_priority: GpuPriority::Normal,
             show_tips: true,
         }
     }
@@ -322,7 +236,7 @@ pub fn config_dir() -> PathBuf {
 
 /// Settings older versions had. `quality` was replaced by the encoder settings in 1.2.
 /// `debug_open_hotkey` only existed in a beta of 1.2.
-const RETIRED_KEYS: [&str; 2] = ["quality", "debug_open_hotkey"];
+const RETIRED_KEYS: [&str; 4] = ["quality", "debug_open_hotkey", "cpu_priority", "gpu_priority"];
 
 /// "Pause recording" survives a restart: while paused, an empty marker file `paused` sits next to
 /// config.toml. (A separate file, so saving settings can never overwrite it.)
@@ -605,7 +519,6 @@ impl Config {
             || self.capture_cursor != old.capture_cursor
             || self.hdr_to_sdr != old.hdr_to_sdr
             || self.hdr_paper_white_nits != old.hdr_paper_white_nits
-            || self.gpu_priority != old.gpu_priority
     }
 }
 
@@ -754,18 +667,6 @@ mod tests {
     }
 
     #[test]
-    fn recorder_defaults_to_normal_priority() {
-        assert_eq!(Config::default().cpu_priority, CpuPriority::Normal);
-        assert_eq!(Config::default().gpu_priority, GpuPriority::Normal);
-        // a config.toml written before this setting existed gets the default
-        let old: Config = toml::from_str("fps = 60\nmonitor = 1\n").unwrap();
-        assert_eq!(old.cpu_priority, CpuPriority::Normal);
-        let c: Config = toml::from_str("cpu_priority = \"normal\"\n").unwrap();
-        assert_eq!(c.cpu_priority, CpuPriority::Normal);
-        assert!(toml::to_string(&Config::default()).unwrap().contains("cpu_priority = \"normal\""));
-    }
-
-    #[test]
     fn monitor_numbers_resolve_with_primary_fallback() {
         // three monitors, the second one (index 1) is the primary
         assert_eq!(resolve_monitor(0, 3, 1), 1); // 0 = primary
@@ -795,7 +696,7 @@ mod tests {
         assert_eq!(c.record_format, RecordFormat::HybridMp4);
         assert_eq!(c.video_encoder, VideoEncoderKind::NvencH264);
         assert_eq!(c.audio_encoder, AudioEncoder::Aac);
-        assert_eq!((c.rate_control, c.target_quality, c.keyint_sec), (RateControl::Cqvbr, 20, 2));
+        assert_eq!((c.rate_control, c.cqp, c.keyint_sec), (RateControl::Cqp, 20, 2));
         assert_eq!(c.audio_bitrate_kbps, 192);
         let before = c.clone();
         c.sanitize();
@@ -803,11 +704,18 @@ mod tests {
     }
 
     #[test]
+    fn the_priorities_of_older_versions_are_ignored() {
+        let (c, problems) = Config::parse_lenient("cpu_priority = \"high\"\ngpu_priority = \"idle\"\nfps = 30\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(c, Config { fps: 30, ..Config::default() });
+    }
+
+    #[test]
     fn a_1_1_2_config_loads_without_complaints() {
         let (c, problems) = Config::parse_lenient("quality = \"high\"\nreplay_seconds = 120\n");
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(c.replay_seconds, 120);
-        assert_eq!(c.rate_control, RateControl::Cqvbr);
+        assert_eq!(c.rate_control, RateControl::Cqp);
     }
 
     #[test]
@@ -822,7 +730,7 @@ mod tests {
     #[test]
     fn size_estimates() {
         let mut c = Config::default();
-        assert_eq!(c.est_clip_mb(), None); // target quality: depends on the picture
+        assert_eq!(c.est_clip_mb(), None); // constant QP: depends on the picture
         c.rate_control = RateControl::Cbr;
         c.bitrate_kbps = 40_000;
         assert_eq!(c.est_clip_mb(), Some(301)); // 60 s of 40 Mbps + 0.2 Mbps audio
@@ -835,7 +743,8 @@ mod tests {
         let mut c = Config::default();
         let one_minute = c.memory_plan(qhd, 32_768);
         assert_eq!((one_minute.limit_mb as u64, one_minute.covers_secs), (one_minute.needed_mb, 60));
-        assert!((450..800).contains(&one_minute.limit_mb), "{one_minute:?}"); // 60 s at up to 60 Mbps
+        assert!((900..1200).contains(&one_minute.limit_mb), "{one_minute:?}"); // 60 s at about 125 Mbps, with nothing but action
+        assert!((450..700).contains(&c.memory_plan((1920, 1080), 32_768).limit_mb));
         c.replay_seconds = 300;
         let five = c.memory_plan(qhd, 32_768);
         assert!(five.limit_mb > one_minute.limit_mb * 4 && five.covers_secs == 300, "{five:?}");
@@ -913,31 +822,15 @@ mod tests {
     }
 
     #[test]
-    fn gpu_priority_setting() {
-        let old: Config = toml::from_str("fps = 60\n").unwrap();
-        assert_eq!(old.gpu_priority, GpuPriority::Normal);
-        let c: Config = toml::from_str("gpu_priority = \"high\"\n").unwrap();
-        assert_eq!(c.gpu_priority, GpuPriority::High);
-        assert!(toml::to_string(&Config::default()).unwrap().contains("gpu_priority = \"normal\""));
-        assert_eq!(GpuPriority::Idle.dxgi_value(), -7);
-        assert_eq!(GpuPriority::BelowNormal.dxgi_value(), -3);
-        assert_eq!(GpuPriority::Normal.dxgi_value(), 0);
-        assert_eq!(GpuPriority::AboveNormal.dxgi_value(), 3);
-        assert_eq!(GpuPriority::High.dxgi_value(), 7);
-        // The device is created when capture starts, so a change must rebuild the pipeline.
-        assert!(c.needs_restart(&Config::default()));
-    }
-
-    #[test]
     fn one_bad_value_does_not_reset_the_other_settings() {
         let (c, problems) = Config::parse_lenient(
-            "fps = 120\nhotkey = \"Ctrl+F9\"\ngpu_priority = \"lowest\"\ncpu_priority = \"normal\"\n",
+            "fps = 120\nhotkey = \"Ctrl+F9\"\nrate_control = \"lowest\"\nreplay_seconds = 90\n",
         );
         assert_eq!(c.fps, 120);
         assert_eq!(c.hotkey, "Ctrl+F9");
-        assert_eq!(c.cpu_priority, CpuPriority::Normal);
-        assert_eq!(c.gpu_priority, GpuPriority::Normal, "the bad one falls back to its default");
-        assert_eq!(problems, vec!["`gpu_priority` has an invalid value".to_string()]);
+        assert_eq!(c.replay_seconds, 90);
+        assert_eq!(c.rate_control, Config::default().rate_control, "the bad one falls back to its default");
+        assert_eq!(problems, vec!["`rate_control` has an invalid value".to_string()]);
     }
 
     #[test]
@@ -962,18 +855,5 @@ mod tests {
         let (c, problems) = Config::parse_lenient("");
         assert_eq!(c, Config::default());
         assert!(problems.is_empty());
-    }
-
-    #[test]
-    fn priority_dropdowns_cover_every_choice_with_distinct_labels() {
-        let cpu: Vec<_> = CpuPriority::ALL.iter().map(|p| p.label()).collect();
-        let gpu: Vec<_> = GpuPriority::ALL.iter().map(|p| p.label()).collect();
-        assert_eq!(cpu.len(), 5);
-        assert_eq!(gpu.len(), 5);
-        assert_ne!(cpu[0], cpu[1]);
-        assert_ne!(gpu[0], gpu[1]);
-        // The entry marked "(default)" is the real default.
-        assert!(Config::default().cpu_priority.label().contains("default"));
-        assert!(Config::default().gpu_priority.label().contains("default"));
     }
 }

@@ -11,8 +11,10 @@ hotkey it saves that footage to a video file. Nothing is written to disk until y
   profile, B-frames and more, or leave the defaults alone.
 - **Knows your PC.** Settings only offers encoders that really start on your hardware, and the frame rates and
   resolutions your monitor can show. The window follows the Windows light/dark theme.
-- **Optimizes itself.** One click plays a short mini game, records it with different settings, and finds the best
+- **Optimizes itself.** One click plays a mini game, records it with different settings, and finds the best
   quality your PC can record without slowing games down.
+- **Proves it in your own game.** *Test My Game* measures your game without and with recording, and a built-in analysis explains
+  the result: figures, reasons, and what to change.
 - **Self-contained.** No background services. It sits in the system tray and is available as either an
   installer or a portable download.
 - **HDR friendly.** If your monitor is in HDR mode, clips are converted to SDR on the GPU so they don't
@@ -66,7 +68,7 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 | Resolution | Output size of the clips. Default is **Native** (your monitor's resolution); lower options scale down on the GPU. Clips are never upscaled. |
 | Recording format | Hybrid MP4 (default), Hybrid MOV, MKV, MP4, MOV, fragmented MP4/MOV, FLV, MPEG-TS or HLS. Only the encoders a format can hold are offered. |
 | Video encoder | The encoders that work on this PC: NVIDIA, AMD or Intel hardware encoders, and x264, SVT-AV1 and AOM AV1 on the processor. |
-| Encoder settings | Rate control, bitrate or quality, keyframe interval, preset, tuning, multipass, profile, look-ahead, adaptive quantization, B-frames and custom options. The list changes with the encoder. |
+| Encoder settings | Rate control, bitrate or quality, keyframe interval, preset, tuning, multipass, profile, look-ahead, adaptive quantization, B-frames and custom options. The list changes with the encoder, and choosing another one fills in [its own recommended default settings](#recommended-default-settings). |
 | Audio encoder, bitrate | AAC (default), Opus, FLAC, ALAC or PCM; 64 to 320 Kbps for AAC and Opus. The others are lossless. |
 | Memory limit | The most RAM the replay may use. **Automatic** (default) works it out from your other settings, up to a quarter of the PC's memory. Untick it to choose a limit yourself. When the limit is reached, the oldest footage goes first. |
 | File name prefix | What saved clips' names start with. |
@@ -82,60 +84,140 @@ Changes take effect within a couple of seconds; the recorder restarts its buffer
 | Cursor | Show the mouse cursor in clips (on by default; games that hide it stay without one). |
 | HDR | Convert HDR to SDR so clips look right (on by default; only does anything while the monitor is in HDR mode). |
 | Startup | Start LuxReplay when you sign in or unlock your PC (creates a Task Scheduler task; unticking removes it). |
-| CPU priority | Normal by default. Choose Idle or Below normal to favor other apps, or Above normal or High to favor the recorder under CPU-heavy load. Applied within a couple of seconds. |
-| GPU priority | Normal by default. Lower levels favor a GPU-heavy game; higher levels favor recording when the GPU is busy. Capture restarts automatically when you change it. |
 | Feedback | Beep when a clip is saved, when recording is paused / resumed, and when the hotkey starts / stops logging. |
 | Tips | When you change a setting, a pop-up explains it and offers suggestions that go well with it. On by default. |
 
 **Defaults** resets only the settings on the page you are looking at. Nothing is saved until you press **Apply**.
 
+### Recommended default settings
+
+Every encoder has its own. Choosing an encoder fills them in, with bitrates that suit your resolution and frame rate.
+
+| Encoder | Rate control | Quality | Preset | Profile | Adaptive quantization | B-frames |
+| --- | --- | --- | --- | --- | --- | --- |
+| NVIDIA H.264 (default) | Constant QP | 20 | P5 | High | On | 2 |
+| NVIDIA HEVC | Constant QP | 20 | P5 | Main | On | 2 |
+| NVIDIA AV1 | Constant QP | 20 | P5 | - | On | 2 |
+| AMD H.264, HEVC, AV1 | Constant QP | 20 | Quality | High (H.264) | - | 0 (H.264) |
+| Intel H.264, HEVC | Target quality | 20 | TU4 | High (H.264) | - | 3 |
+| Intel AV1 | Constant QP | 20 | TU4 | - | - | 3 |
+| x264 | CRF | 20 | veryfast | High | - | 2 |
+| SVT-AV1, AOM AV1 | CRF | 30 | 8 | - | - | - |
+
+All of them have a keyframe every 2 seconds. The NVIDIA ones also have High Quality tuning, two passes (quarter resolution) and no
+look-ahead. They follow OBS's [recording guide](https://obsproject.com/kb/advanced-recording-settings-guide) and, for encoders it doesn't
+cover, what OBS uses itself; the quality of the last row follows FFmpeg's [AV1 guide](https://trac.ffmpeg.org/wiki/Encode/AV1). LuxReplay isn't affiliated with OBS.
+
 ### Optimize for this PC
 
-**Settings > Optimize** (or the tray menu) finds the best recording settings by trying them out. Answer a few questions (what
-matters most, highest frame rate, smooth or sharp, whether clips must play everywhere, and optionally how large a clip may get)
-and press **Test my PC**. A mini game then plays by itself in full screen for about three to six minutes while LuxReplay records
-it with one group of settings after the other. **Esc** cancels. Close your games first; the picture moves fast and flashes.
+**Settings > Optimize** (or the tray menu) finds the best recording settings for your PC by trying them out. Answer a few questions
+(what matters most, highest frame rate, whether clips must play everywhere, and optionally how large a clip may get) and press
+**Test my PC**. **Esc** cancels. Close your games first and leave the PC alone meanwhile; the picture moves fast and flashes.
 
-It measures the game's average and slowest frame rate with and without recording, lost and repeated frames in the clip, and how
-busy the graphics card's encoder and the processor are. What costs most is decided first:
+A mini game plays by itself in full screen while LuxReplay records it for real. That shows how many frames per second the game loses,
+whether it stutters, and whether the clip loses or repeats frames. The test guides itself, and each step depends on the last:
 
-1. The game alone, and the smallest possible recording. Capturing the screen costs a little whatever the settings, and that part
-   isn't held against better ones.
-2. Frame rate and resolution, from the best your monitor can show downwards until your PC has headroom. Before 120 fps
-   are chosen, the game is slowed down to about 130 fps and recorded at 120 and at 60 fps. On some PCs Windows hands over only
-   every second frame of a game, and then a 120 fps clip is mostly repeats. So 120 fps have to bring at least 1.5 times the
-   new frames that 60 fps do, unless you answered **Best clips**.
-3. The encoder's preset, multipass, adaptive quantization, B-frames, look-ahead and tuning, in combination: the best looking one
-   that works. What clearly fails rules out everything heavier, so about eight tries are enough. Which of two working combinations
-   looks better follows from rules of thumb; the test doesn't measure picture quality.
-4. The other GPU priority (High, or Normal if you use High). It only changes if that clearly helps.
-5. The quality level and maximum bitrate, from the measured bitrate, your size limit and the memory the replay may use.
-6. The result once more, for longer. If it doesn't hold, it goes a step down. This time a 10-second clip is really saved to your
-   clips folder, to check its size, length and sound, and deleted again. If it is above your size limit, the bitrate goes down.
+1. **Two baselines.** The game without any recording, and a bare recorder with the lowest settings there are. Everything after that is graded
+   only by what its settings add. The game alone is measured again in between, because a graphics card slows down a little as it warms up.
+2. **LuxReplay's recommended default settings.** On NVIDIA cards that is constant quality 20 and a medium preset. Your own settings are recorded too.
+3. **If that gets a good grade,** the test goes up. It records the finest settings of the test. If they run well, everything lighter does too and
+   needs no recording of its own. If not, it looks for the limit in between.
+4. **If it gets a bad grade,** the test looks for the cause, like somebody who reads a benchmark log. Stutters point to look-ahead, lost frames
+   with a full video encoder to the preset, and so on. It turns the most likely culprit down and records again. If that didn't help, the
+   setting is put back and the next one is suspected. If lower quality doesn't help either, the frame rate goes down.
+5. **A demanding game.** The mini game is slowed down on purpose, and the settings have to hold there too.
+6. **A last check.** LuxReplay's recommended optimized settings, the best the test found, are recorded once more for longer, and a 10-second clip is saved to see how large it gets, and
+   deleted again.
 
-The game alone is measured again before every recording, because a graphics card slows down a little as it warms up.
+In between, the mini game pauses for a moment while two seconds of its picture are encoded with a few settings and compared with the original. That shows
+what each option brings and how much work it is for the video encoder, so that only the promising settings are recorded.
+
+The test took about 4 minutes on our PC. It can take up to 10 if it has to find out what is too much for your PC.
+
+**What is tested:** the frame rate, quality from 16 to 24 (19 to 29 on AV1's longer scale) with constant QP and with variable bitrate with target quality,
+the presets, multipass, look-ahead and adaptive quantization. Above 60 fps the test also checks whether more frames per second really bring new ones.
+
+**Which encoder** depends on your answer about sharing. *Must play everywhere* tests only H.264, *Newer formats are fine* only the newest
+format that your graphics card and your file format can handle. Another one is only used if that one doesn't work.
+
+**What isn't tested,** to save time: quality outside that range, lossless, constant bitrate, B-frames, the keyframe interval and the profile. They either
+don't change performance or are a poor choice for recording games. The resolution is your choice, and the test keeps it.
+
+Every recording gets grades from 0 to 100, with letters from A+ to F:
+
+| Grade | What it says |
+| --- | --- |
+| Quality | How close the clip is to the original, less something for lost and repeated frames. |
+| Performance | How little the game notices beyond the bare recorder: frame rate, slowest moments, stutters, and how busy the video encoder is. |
+| Overall | Both, weighted by what matters most to you, less a few points each time the files double in size. |
+
+LuxReplay's recommended optimized settings are those with the best overall grade among the settings your answers allow and that held in every game, also the demanding one.
+
+You then see:
+
+- LuxReplay's recommended optimized settings, their grades next to those of your settings now, why they were chosen, and what they change compared with your settings now,
+- other good choices, such as a finer picture or smaller files, each with what speaks for and against it. One click applies them,
+- what was found out about your PC: what caused problems, what each setting costs and brings, and the figures behind it,
+- a table of every recording, which you can sort. Those that were too much for your PC are marked, with the reason.
+
+The picture score says how alike the clip and the original are (it is called SSIM): 1 is the original itself. The second figure is for the worst
+moments, usually fast action.
 
 **Better settings often cost the game no extra fps.** The video encoder is a separate part of the graphics card, and most of the cost
-is capturing the screen. Settings that are too high damage the clip instead: frames are lost or repeated. The result shows both.
+is capturing the screen. On the PC LuxReplay is developed on, a game lost 10% of its frame rate with the encoder 28% busy, and the same 10% with it
+74% busy. Settings that are too high damage the clip instead: frames are lost or repeated. The result shows both.
 
-CPU priority isn't tried, because with a graphics card encoder LuxReplay needs less than 1% of the processor.
+**Lossless** can be chosen by hand. It keeps every detail, but such clips are huge (about 630 to 750 Mbps at 1080p and 60 fps in our tests) and don't play in many programs.
 
-Lossless is left out on purpose: such clips are often ten times larger or more, don't fit into memory and don't play in many programs.
+**Nothing changes until you press *Use these settings*** or *Use this*, and only frame rate and video encoder settings ever do.
+Resolution, hotkeys, folders, sound, microphone, monitor, replay length and everything else stay as they are.
 
-You then see your settings next to the recommended ones, with the reasons. **Nothing changes until you press *Use these settings*,**
-and only resolution, frame rate, video encoder settings and GPU priority ever do. Hotkeys, folders, sound, microphone, monitor, replay length
-and everything else stay as they are.
+LuxReplay has no settings for CPU and GPU priority any more, because they never showed a benefit. A `config.toml` that still has them loads
+as before; they are ignored.
 
 Everything is logged from the first second. After each test, also a failed one, a report is saved in `LuxReplay-Reports` in your
 Documents folder. Like the debug terminal's, it begins with instructions for an AI, so you can upload it to ChatGPT or Claude as
 it is. It holds no video or sound, and your user folder's name is removed.
 
 The game shows its frame rate in the corner. It draws as fast as it can and never waits for the monitor, so fixed refresh rates,
-G-SYNC, FreeSync and V-Sync don't change the result. If a frame rate limiter is active, the test works around it and tells you.
+G-SYNC, FreeSync and V-Sync don't change the result. Windows doesn't always hand over every frame of a game, and how many are missing can
+differ from one test to the next. The result says when that is the reason for repeated frames, because no setting changes it. If a frame rate limiter is active, the test works around it and tells you.
 
 The recorder pauses during the test and starts again by itself, with an empty replay buffer. The test also works while recording is
 paused; it stays paused afterwards. A test scene can't stand for every
 game: if one still runs worse than you like, choose *Smooth games* and test again.
+
+### Test My Game
+
+**Settings > Test My Game** (or the tray menu) shows what recording costs in one of your own games.
+
+1. Press **Test My Game**. Recording pauses by itself.
+2. Open your game, go where you normally play, and press the logging hotkey (Ctrl+Shift+F8). You hear a sound.
+3. Keep moving around the same way for 30 seconds (or 1 or 2 minutes). LuxReplay measures the game without recording.
+4. At the second sound recording switches on, and the same time is measured again. Keep doing the same.
+5. At the last, different sound you can stop playing. LuxReplay takes a few seconds to grade the picture; then the report is saved and the analysis
+   waits in the Settings window.
+
+You get two grades, on the same scales as those of Optimize:
+
+- **Quality:** how close clips with your settings are to the original, less something for frames that were lost or repeated in your game. The picture
+  itself is measured with LuxReplay's own test scene, because nobody has the original of what your game showed.
+- **Performance:** how little your game notices. Here everything that recording costs counts, also the part no setting changes, so it can be
+  lower than in Optimize. If the game varied too much for an honest grade, there is none.
+
+Change a setting, press **Apply** and test again: the grades of your last test of the same game are shown next to the new ones, with what you changed.
+
+Pressing the hotkey again cancels. The more alike both halves are, the more exact the result; if the game itself varied too much, the
+analysis says so instead of guessing. The game's frame rate comes from a counter in Windows. Nothing is loaded into the game and nothing
+in it is changed. If a game doesn't let other programs look, as with many protections against cheating, its frames are counted at the monitor
+instead. That works in full screen and borderless; in a window, only the rest is measured then.
+
+### Analysis
+
+**Settings > Analysis** explains a report in plain words: a verdict, what was found and why with the figures it rests on, and
+suggestions with how sure they are. Suggestions that concern LuxReplay's settings can be applied with one click. It opens by itself
+after Test My Game, has the newest report of Optimize ready, and reads any older report too, also those of the debug terminal: pick one from the list or open a
+file. Everything happens on your PC.
 
 ### Debug terminal
 
@@ -175,7 +257,7 @@ LuxReplay only measures and reports while the terminal shows live figures or log
 
 ### Tray menu
 
-Save now, Settings, Optimize for this PC, Open clips folder, Debug terminal, Pause recording, Reset to default, Exit. A paused recorder stays paused after you
+Save now, Settings, Optimize for this PC, Test My Game, Analyze a report, Open clips folder, Debug terminal, Pause recording, Reset to default, Exit. A paused recorder stays paused after you
 exit and restart LuxReplay (or restart the PC) until you un-pause it from the same menu.
 
 **Reset to default...** asks first, then deletes `config.toml` and creates a new one, so every setting on every page is back to
@@ -287,7 +369,9 @@ Windows install without the Visual C++ Redistributable.
 | Tray, hotkey | `src/app.rs`, `src/hotkey.rs` | Hidden window, tray icon, global hotkey. |
 | Settings window | `src/settings.rs` | egui. It runs as a separate short-lived process (`LuxReplay.exe --settings`), so no UI code is loaded while you game. |
 | Debug terminal | `src/debug/` | A separate process (`LuxReplay.exe --debug`). The recorder reports to it through a named pipe, only while it is open; CPU and GPU use are measured by the terminal itself. |
-| Optimizer | `src/optimize/` | `plan.rs` decides what to try and judges it, `run.rs` records with the real pipeline and measures, `scene.rs` and `scene.hlsl` are the mini game. Test scene and recording run in processes of their own. |
+| Optimizer | `src/optimize/` | `search.rs` decides what to try, `plan.rs` judges it, `study.rs` and `findings.rs` draw the conclusions, `run.rs` records with the real pipeline and measures, `looks.rs` compares the picture quality, `scene.rs` and `scene.hlsl` are the mini game. Test scene and recording run in processes of their own. |
+| Test My Game | `src/gametest/` | Measures in a process of its own; `frames.rs` reads the game's frame counter from Windows' graphics kernel. |
+| Analysis | `src/analysis/` | Reads the reports and nothing else. The rules are in `mod.rs`. |
 | Start with Windows | `src/startup.rs` | Task Scheduler task via `schtasks.exe`. |
 | Config | `src/config.rs` | TOML file in `%APPDATA%\LuxReplay`. |
 
