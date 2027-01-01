@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.2
+
+- **Test My Game:** the message before the test no longer switches back and forth, and its key works the whole time it is shown. It now says for any game where to start the test: in the game itself, not in a menu or lobby. If no game is found, it says so.
+
 ## 2.1.1
 
 - **Installer:** it no longer asks for the Microsoft Visual C++ Redistributable on PCs that already have it. If you chose to install it there, its setup failed because of the newer version. LuxReplay itself hasn't changed.

@@ -49,6 +49,8 @@ const CANCELLED: &str = "The test was cancelled.";
 const READY: u32 = 3;
 /// Frames in a second that a game has, and hardly anything else.
 const PLAYING: usize = 20;
+/// They come in bursts: a second without any says nothing, but this long without them does.
+const QUIET: Duration = Duration::from_secs(4);
 /// How long something is shown although no game is in front.
 const NOTICE: Duration = Duration::from_secs(8);
 /// A warning about stutter goes away so long after the last one.
@@ -129,7 +131,9 @@ fn run(rx: Receiver<Tell>, tx: Sender<Tell>, cfg: Config) {
         trial: None,
         report: None,
         test_key: String::new(),
-        presented: 0,
+        played: None,
+        pressed: None,
+        missed: None,
         message: None,
         cfg,
     };
@@ -190,8 +194,12 @@ struct State {
     report: Option<(Report, Instant)>,
     /// What starts it, cancels it and closes the results; empty without a test.
     test_key: String,
-    /// Frames of the program in front in the last second, before the test.
-    presented: usize,
+    /// Before the test: the last program in front that had frames like a game, and when.
+    played: Option<(u32, Instant)>,
+    /// The key was pressed, and frames of a game are still awaited.
+    pressed: Option<Instant>,
+    /// None came.
+    missed: Option<Instant>,
     /// Shown for a while instead of the figures.
     message: Option<(String, Instant)>,
 }
@@ -213,7 +221,13 @@ impl State {
                 self.report = None;
                 self.draw();
             }
-            Tell::TestKey => self.begin_test(),
+            // (Before it can measure, the screen doesn't ask for the key yet.)
+            Tell::TestKey if self.armed.is_some() && self.seconds >= READY => {
+                (self.pressed, self.missed) = (Some(Instant::now()), None);
+                self.begin_test();
+                self.draw();
+            }
+            Tell::TestKey => {}
             // (It would be in the way of the measuring.)
             Tell::Toggle if self.trial.is_some() => {}
             Tell::Toggle => {
@@ -302,7 +316,8 @@ impl State {
         if self.trial.is_some() {
             self.end_test(None);
         }
-        (self.report, self.message, self.presented) = (None, None, 0);
+        (self.report, self.message) = (None, None);
+        (self.played, self.pressed, self.missed) = (None, None, None);
         if key.is_empty() {
             return Status::Failed("All keys for the test are used by other programs.".into()).save();
         }
@@ -316,10 +331,18 @@ impl State {
         self.draw();
     }
 
+    /// Once the key was pressed: starts the test as soon as there is a game, or says that there is none.
     fn begin_test(&mut self) {
-        // (What is missing is on the screen.)
-        let Some(f) = front().filter(|f| !f.shell && self.armed.is_some() && self.seconds >= READY && self.presented >= PLAYING) else { return };
-        self.armed = None;
+        let Some(pressed) = self.pressed else { return };
+        let game = front().filter(|f| !f.shell && self.played.is_some_and(|p| p.0 == f.process && p.1.elapsed() < QUIET));
+        let Some(f) = game else {
+            if pressed.elapsed() > QUIET {
+                (self.pressed, self.missed) = (None, Some(Instant::now()));
+                self.draw();
+            }
+            return;
+        };
+        (self.armed, self.pressed) = (None, None);
         self.message = None;
         (self.pinned, self.game, self.last_game) = (Some(f.process), Some(f.process), Some(f.process));
         self.rolling.clear();
@@ -409,6 +432,12 @@ impl State {
             Status::Failed("The test was not started.".into()).save();
             self.draw();
         }
+        if self.armed.is_some() {
+            self.begin_test();
+            if self.missed.take_if(|m| m.elapsed() > NOTICE).is_some() {
+                self.draw();
+            }
+        }
         if self.report.take_if(|r| r.1.elapsed() > RESULTS).is_some() {
             self.draw();
         }
@@ -462,7 +491,9 @@ impl State {
         let stats = self.stats.take();
         self.seconds += 1;
         if self.armed.is_some() {
-            self.presented = frames.len();
+            if let Some(g) = self.game.filter(|_| frames.len() >= PLAYING) {
+                self.played = Some((g, Instant::now()));
+            }
             if self.reader.no_frames.is_some() {
                 self.armed = None;
                 Status::Failed(no_permission().into()).save();
@@ -550,17 +581,7 @@ impl State {
         let small = |t: &str, c: Color| Row::Text(vec![span(t, Size::Small, c)], Vec::new());
         let key = &self.test_key;
         if self.armed.is_some() {
-            let mut rows = vec![Row::Text(vec![span("Test My Game", Size::Normal, WHITE)], Vec::new())];
-            if self.seconds < READY {
-                rows.push(small("One moment...", DIM));
-            } else if self.presented < PLAYING {
-                rows.push(Row::Text(vec![span("Open your game first", Size::Normal, ORANGE)], Vec::new()));
-                rows.push(small(&format!("Then press {key} to start the test."), WHITE));
-            } else {
-                rows.push(Row::Text(vec![span(format!("Press {key} to start"), Size::Big, GREEN)], Vec::new()));
-                rows.push(small("First go where you can move around, like a firing range.", WHITE));
-            }
-            return rows;
+            return invitation(key, self.seconds >= READY, self.pressed.is_some(), self.missed.is_some());
         }
         if let Some(t) = &self.trial {
             return t.rows(Instant::now(), key);
@@ -765,6 +786,25 @@ fn program(process: u32) -> String {
     }
 }
 
+/// Before the test. It stays the same whatever is in front, so that nobody has to wait for the right moment.
+fn invitation(key: &str, ready: bool, pressed: bool, missed: bool) -> Vec<Row> {
+    let text = |t: &str, size: Size, c: Color| Row::Text(vec![span(t, size, c)], Vec::new());
+    let mut rows = vec![text("Test My Game", Size::Normal, WHITE)];
+    if !ready {
+        rows.push(text("One moment...", Size::Small, DIM));
+        return rows;
+    }
+    rows.push(text("1. Get into the game itself first", Size::Normal, WHITE));
+    rows.push(text("Go where you can move around, not a menu or lobby.", Size::Small, WHITE));
+    rows.push(text(&format!("2. Press {key} when you are ready"), Size::Big, GREEN));
+    if pressed {
+        rows.push(text("Looking for your game...", Size::Small, WHITE));
+    } else if missed {
+        rows.push(text(&format!("No game found. Click into your game, then press {key} again."), Size::Small, ORANGE));
+    }
+    rows
+}
+
 fn rect(m: HMONITOR) -> Option<RECT> {
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe { GetMonitorInfoW(m, &mut info) }.as_bool().then_some(info.rcMonitor)
@@ -880,6 +920,16 @@ mod tests {
         assert!(!few.contains("GPU") && !few.contains("RAM") && !few.contains("NVENC") && few.contains("144 FPS"));
         let nothing = words(&rows(&Summary::default(), None, &[], &Config::default(), &[]));
         assert!(nothing.starts_with("- FPS") && nothing.contains("Not recording"), "{nothing}");
+    }
+
+    #[test]
+    fn the_key_is_always_in_the_invitation() {
+        for (pressed, missed) in [(false, false), (true, false), (false, true)] {
+            let text = words(&invitation("F8", true, pressed, missed));
+            assert!(text.contains("2. Press F8 when") && text.contains("1. Get into the game"), "{text}");
+            assert_eq!(text.contains("No game found"), missed);
+        }
+        assert!(!words(&invitation("F8", false, false, false)).contains("F8"));
     }
 
     /// Writes pictures of the panel to look at, as target/overlay-*.bmp.

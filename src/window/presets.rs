@@ -369,8 +369,8 @@ impl Window {
                     ui.add_space(6.0);
                     for (n, step) in [
                         "Click Start. If Windows asks for permission, choose Yes.",
-                        "Open your game and go where you can move around, like a firing range.",
-                        "Follow the message at the top of your game. It tells you which key to press.",
+                        "Open your game and go where you can move around, not a menu or lobby.",
+                        "When you are ready, press the key that the message at the top of your game shows.",
                     ]
                     .iter()
                     .enumerate()
@@ -398,7 +398,7 @@ impl Window {
                 Guide::Test(Status::Ready(key)) => {
                     ui.label(big("Ready. Now go to your game.".into()).color(good));
                     ui.add_space(4.0);
-                    ui.label(RichText::new(format!("A message at the top of the screen says when to press {key}.")).size(15.0));
+                    ui.label(RichText::new(format!("Go where you can move around, not a menu or lobby. Press {key} when you are ready.")).size(15.0));
                     ui.weak("No message in your game? Set the game to borderless or windowed fullscreen in its video settings.");
                 }
                 Guide::Test(Status::Running) => {
