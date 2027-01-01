@@ -1,72 +1,51 @@
 [package]
 name = "luxreplay"
-version = "1.3.0"
+version = "2.0.0"
 edition = "2021"
 publish = false
-license = "GPL-3.0-or-later"
-readme = "README.md"
-description = "LuxReplay - tiny instant-replay recorder: hardware-encoded rolling buffer, hotkey saves the last N minutes"
+license = "GPL-3.0-only"
+description = "OBS's replay buffer as a small tray app"
 
 [[bin]]
 name = "LuxReplay"
 path = "src/main.rs"
 
 [dependencies]
-bytes = "1"
-serde = { version = "1", features = ["derive"] }
-toml = "1"
-
-[target.'cfg(windows)'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
-windows = { version = "0.101", features = [
-    "Foundation",
-    "Graphics_Capture",
-    "Graphics_DirectX",
-    "Graphics_DirectX_Direct3D11",
-    "Win32_Foundation",
+libobs-bootstrapper = "0.5"
+libobs-wrapper = { version = "10.0.2", default-features = false, features = ["enable_runtime"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tokio = { version = "1", default-features = false, features = ["rt"] }
+windows = { version = "0.62", features = [
     "Win32_Devices_Display",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D_Fxc",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
+    "Win32_Foundation",
     "Win32_Graphics_Gdi",
-    "Win32_Media_Audio",
-    "Win32_Storage_FileSystem",
     "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_Security",
-    "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
-    "Win32_System_IO",
     "Win32_System_LibraryLoader",
-    "Win32_System_Ole",
-    "Win32_System_Performance",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_Pipes",
-    "Win32_System_Power",
-    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
-    "Win32_System_Variant",
-    "Win32_System_WinRT",
-    "Win32_System_WinRT_Direct3D11",
-    "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
-    "Wdk_Graphics_Direct3D",
-    "Wdk_System_SystemInformation",
 ] }
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [build-dependencies]
-cc = "1"
+libobs-bootstrapper = "0.5"
 winresource = "0.1"
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"

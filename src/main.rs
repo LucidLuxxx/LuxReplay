@@ -1,82 +1,35 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
-#![allow(non_snake_case)]
+//! LuxReplay: OBS's replay buffer as a small tray app.
+#![windows_subsystem = "windows"]
 
-mod advice;
+mod autostart;
 mod config;
-mod encopts;
-mod grade;
-mod hdr;
+mod engine;
 mod hotkey;
-mod logger;
-mod mixer;
-mod pacer;
-mod ring;
-mod util;
+mod monitors;
+mod options;
+mod overlay;
+mod recorder;
+mod runtime;
+mod tools;
+mod tray;
+mod window;
 
-#[cfg(windows)]
-mod analysis;
-#[cfg(windows)]
-mod app;
-#[cfg(windows)]
-mod audio;
-#[cfg(windows)]
-mod capture;
-#[cfg(windows)]
-mod debug;
-#[cfg(windows)]
-mod encoder;
-#[cfg(windows)]
-mod ffmpeg;
-#[cfg(windows)]
-mod folderpick;
-#[cfg(windows)]
-mod gametest;
-#[cfg(windows)]
-mod mux;
-#[cfg(windows)]
-mod optimize;
-#[cfg(windows)]
-mod pipeline;
-#[cfg(windows)]
-mod settings;
-#[cfg(windows)]
-mod system;
-mod startup;
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 
-#[cfg(windows)]
 fn main() {
-    // The debug terminal doesn't need FFmpeg, and is most useful when something is wrong.
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--debug") {
-        return debug::terminal::run(args.iter().any(|a| a == debug::terminal::LOG_NOW));
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    if let Some(i) = args.iter().position(|a| a == debug::terminal::SAVE_LATER) {
-        return debug::terminal::offer_to_save(args.get(i + 1));
-    }
-    if args.iter().any(|a| a == optimize::CONDUCT) {
-        return optimize::run::conduct();
-    }
-    if let Some(i) = args.iter().position(|a| a == optimize::SCENE) {
-        return optimize::scene::run(args.get(i + 1).and_then(|m| m.parse().ok()).unwrap_or(0));
-    }
-    if args.iter().any(|a| a == gametest::CONDUCT) {
-        return gametest::conduct();
-    }
-    if let Err(e) = ffmpeg::load() {
-        app::fatal(&e);
-        return;
-    }
-    if args.iter().any(|a| a == "--settings") {
-        settings::run(settings::Start::ALL.into_iter().find(|s| args.iter().any(|a| a == s.arg())));
+    if std::env::args().any(|a| a == window::ARG) {
+        window::run();
+    } else if std::env::args().any(|a| a == engine::ARG) {
+        engine::run();
+    } else if let Some(other) = tray::running() {
+        tray::order(other, tray::WINDOW); // started twice: show the window of the first
     } else {
-        logger::init(config::Config::load().debug_log);
-        // --autostart is what the Task Scheduler entry passes: if LuxReplay is already running
-        // (e.g. the PC was just unlocked) it should do nothing instead of opening Settings.
-        app::run(args.iter().any(|a| a == "--autostart"));
+        tray::run();
     }
 }
 
-#[cfg(not(windows))]
-fn main() {
-    eprintln!("LuxReplay only runs on Windows.");
-}
+#[cfg(test)]
+mod live_tests;

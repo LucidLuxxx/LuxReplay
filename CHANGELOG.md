@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.0
+
+LuxReplay was rewritten from scratch as a small app around OBS's own replay buffer.
+
+- **Recording by OBS.** Screen capture, sound and encoding are done by libobs, the library behind OBS Studio. You don't need OBS installed: the needed parts are downloaded once from the official release.
+- **All encoder settings OBS has,** for every encoder your PC offers, read live from OBS. *Recommended* brings back the settings LuxReplay starts with.
+- **Settings apply as soon as you change them.** Most of them start the recording anew, with an empty replay.
+- **Overlay** (Ctrl+Shift+F7): frame rate with 1% and 0.1% lows, GPU, encoder, CPU and memory load, temperatures, what LuxReplay itself uses, and the active encoder with its settings, as averages of the last seconds in the game. After you change a recording setting, the frame rate before it is shown for comparison. Measured with PresentMon and LibreHardwareMonitor.
+- **Force SDR** for HDR monitors, OBS's own option.
+- **Hotkeys** for saving (Ctrl+Shift+F10), pausing (Ctrl+Shift+F9) and the overlay.
+- **Removed:** Optimize, Test My Game, Analysis, the debug terminal, tips and grades.
+- **Upgrading from version 1:** settings are not carried over, so set your hotkeys, folder and encoder again. The installer now installs for your user account only. If you had installed version 1 for all users, uninstall it first.
+- The license is now the GNU GPL, version 3 only.
+
 ## 1.3.0
 
 - **Recording costs games less.** In games that run much faster than the clip, Windows now copies only the pictures the clip needs instead of every frame. In the test scene at 300 fps, recording at 60 fps cost 4 to 5% of the frame rate instead of 9%.

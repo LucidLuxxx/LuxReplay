@@ -2,19 +2,10 @@
 target/
 dist/
 
-# editors / IDEs
-.vs/
-.vscode/
-*.user
-*.suo
-
 # local files
 *.log
 *.exe
 *.zip
 
-# FFmpeg libraries (see "Build from source" in the README)
+# left over from version 1
 third_party/
-
-# local folders used for development
-docs/reports/
