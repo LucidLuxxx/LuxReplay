@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<!-- Source of LuxReplay-Manual.pdf. To make it: msedge --headless --no-pdf-header-footer --print-to-pdf=<full path>\LuxReplay-Manual.pdf <full path>\manual.html -->
+<html lang="en"><head><meta charset="utf-8"><title>LuxReplay 2.1 User Manual</title>
+<style>
+@page { size: Letter; margin: 17mm 17mm 18mm; @bottom-left { content: "LuxReplay 2.1 User Manual"; font: 8.5pt "Segoe UI"; color: #667; } @bottom-right { content: counter(page); font: 8.5pt "Segoe UI"; color: #667; } }
+@page :first { @bottom-left { content: none } @bottom-right { content: none } }
+* { box-sizing: border-box }
+body { font: 11pt/1.5 "Segoe UI", sans-serif; color: #1b2027; margin: 0 }
+h1 { font-size: 21pt; line-height: 1.2; margin: 0 0 4mm; color: #00587a; break-before: page; break-after: avoid }
+h2 { font-size: 13.5pt; margin: 6mm 0 1.5mm; break-after: avoid }
+p { margin: 0 0 2.5mm } ul, ol { margin: 0 0 3mm; padding-left: 6.5mm } li { margin-bottom: 1.6mm }
+.cols { display: grid; grid-template-columns: 1fr 88mm; gap: 8mm; align-items: start; break-inside: avoid; margin-bottom: 4mm }
+.cols.small { grid-template-columns: 1fr 74mm }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 6mm; align-items: start; break-inside: avoid; margin: 3mm 0 }
+figure { margin: 0; break-inside: avoid } figcaption { font-size: 9pt; color: #556; margin-top: 1.5mm }
+.shot { position: relative; border-radius: 2mm; overflow: hidden; border: 1px solid #8a929c; background: #1b1b1b }
+.shot img { display: block; width: 100% }
+.b { position: absolute; width: 4.4mm; height: 4.4mm; margin: -2.2mm 0 0 -2.2mm; border-radius: 50%; background: #e8590c; color: #fff; font: 700 8pt/4.4mm "Segoe UI"; text-align: center }
+ol.n { list-style: none; padding: 0; counter-reset: n } ol.n > li { counter-increment: n; position: relative; padding-left: 8.5mm; min-height: 6mm }
+ol.n > li::before { content: counter(n); position: absolute; left: 0; top: .3mm; width: 5.6mm; height: 5.6mm; border-radius: 50%; background: #e8590c; color: #fff; font: 700 9pt/5.6mm "Segoe UI"; text-align: center }
+.note { background: #eef6fa; border-radius: 2mm; padding: 2.5mm 4mm; margin: 3mm 0; break-inside: avoid }
+table { border-collapse: collapse; width: 100%; margin: 2mm 0 4mm; font-size: 10.3pt } th, td { text-align: left; vertical-align: top; padding: 1.7mm 2.5mm; border-bottom: 1px solid #ccd3da } th { color: #00587a } tr { break-inside: avoid } td:first-child { font-weight: 600 }
+kbd { font: 600 10pt "Segoe UI"; background: #eceff2; border: 1px solid #bcc4cc; border-radius: 1mm; padding: 0 1.3mm; white-space: nowrap }
+.cover { height: 235mm; display: flex; flex-direction: column; justify-content: center }
+.cover .t { font-size: 44pt; font-weight: 700; line-height: 1.1; color: #00587a } .cover .s { font-size: 17pt; margin: 2mm 0 12mm }
+a { color: #00587a } .toc { list-style: none; padding: 0; columns: 2; column-gap: 12mm; font-size: 11.5pt } .toc a { color: inherit; text-decoration: none } .toc b { display: inline-block; width: 8mm; color: #00587a }
+</style></head><body>
+
+<section class="cover"><div class="t">LuxReplay</div><div class="s">User Manual for version 2.1</div>
+<p style="max-width:135mm;font-size:12.5pt;margin-bottom:12mm">LuxReplay keeps the last moments of your screen in memory. When something great happens in your game, press a key and it is saved as a video.</p>
+<ol class="toc">
+<li><b>1</b><a href="#install">Install LuxReplay</a></li><li><b>2</b><a href="#first">Save your first replay</a></li><li><b>3</b><a href="#replay">Replay settings</a></li><li><b>4</b><a href="#video">Video and sound</a></li><li><b>5</b><a href="#overlay">The overlay</a></li><li><b>6</b><a href="#test">Test My Game</a></li><li><b>7</b><a href="#ai">Ask an AI for settings</a></li><li><b>8</b><a href="#presets">Presets</a></li><li><b>9</b><a href="#help">If something doesn't work</a></li></ol>
+<p style="font-size:9.5pt;color:#556;margin-top:14mm">The orange numbers in the pictures match the numbered steps next to them. Hardware, file names and measurements in the pictures are examples; yours will look different.</p></section>
+
+<h1 id="install">1. Install LuxReplay</h1>
+<p>You need a 64-bit PC with Windows 11, or Windows 10 version 2004 or newer, and an internet connection for the first start.</p>
+<ol><li>Double-click <b>LuxReplay-Setup-2.1.0.exe</b>.</li>
+<li>If a blue window says "Windows protected your PC", click <b>More info</b>, then <b>Run anyway</b>. Windows shows this because the file isn't signed. Only do it if you downloaded LuxReplay from its official page: github.com/LucidLuxxx/LuxReplay/releases.</li>
+<li>Follow the installer and leave <b>Launch LuxReplay</b> ticked at the end.</li></ol>
+<div class="cols"><div><h2>The first start</h2><ol class="n"><li>Click <b>Download</b>. LuxReplay gets the recording parts of OBS. This happens only once, and you don't need OBS yourself.</li></ol>
+<p>When the download is finished, the settings appear and LuxReplay starts recording into memory. Nothing is saved to your drive until you ask for it.</p>
+<div class="note">If the installer says that the Microsoft Visual C++ Redistributable is missing, choose <b>Yes</b>, install it, and then start LuxReplay.</div></div>
+<figure><div class="shot" style="height:36mm"><img src="images/setup.png" alt="The Download button on the first start"><span class="b" style="left:33%;top:21.2mm">1</span></div><figcaption>The first start</figcaption></figure></div>
+
+<h1 id="first">2. Save your first replay</h1>
+<ol><li>Start your game and play.</li><li>When something happens that you want to keep, press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F10</kbd>. A sound tells you that the replay was saved.</li><li>To watch it, right-click the LuxReplay icon next to the clock and choose <b>Open replay folder</b>. Your replays are in the folder <b>LuxReplay</b> inside your <b>Videos</b>.</li></ol>
+<p>A replay holds what happened <i>before</i> you pressed the key: the last minute, unless you change it.</p>
+<table><tr><th>What you want</th><th>Keys</th></tr><tr><td>Save the replay</td><td><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F10</kbd></td></tr><tr><td>Pause or continue recording</td><td><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F9</kbd></td></tr><tr><td>Show or hide the overlay</td><td><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F7</kbd></td></tr></table>
+<h2>The icon next to the clock</h2>
+<p>LuxReplay keeps running when you close its window. Look for its icon at the bottom right of your screen. If you don't see it, click the small arrow <b>^</b> there.</p>
+<ul><li><b>Click</b> the icon to open the settings.</li><li><b>Right-click</b> it to save a replay, show the overlay, pause, open the replay folder, or choose <b>Exit</b> to stop LuxReplay completely.</li></ul>
+<div class="note">A green dot at the top of the window means LuxReplay is recording. Pausing empties the current replay, so save first if you want to keep it.</div>
+
+<h1 id="replay">3. Replay settings</h1>
+<div class="cols"><div><p>Click the icon next to the clock, then <b>Replay</b>. Changes apply by themselves; there is no Save button.</p>
+<ol class="n"><li><b>Replay length:</b> how much is kept, from 5 seconds to 20 minutes.</li><li><b>Most memory to use:</b> leave <b>Automatic</b> on. LuxReplay then uses at most a quarter of your PC's memory, and only as much as it needs. If a very long replay doesn't fit, it gets shorter.</li><li><b>Hotkeys:</b> to change one, click it and press the new keys. <kbd>Esc</kbd> cancels.</li><li><b>Folder:</b> where replays are saved. Click <b>Browse...</b> to choose another one.</li><li><b>Format:</b> MP4 plays almost everywhere.</li></ol></div>
+<figure><div class="shot"><img src="images/page0.png" alt="The Replay page"><span class="b" style="left:28.3%;top:15.9%">1</span><span class="b" style="left:28.3%;top:20.4%">2</span><span class="b" style="left:28.3%;top:25%">3</span><span class="b" style="left:28.3%;top:36%">4</span><span class="b" style="left:28.3%;top:45.1%">5</span></div><figcaption>Settings &gt; Replay</figcaption></figure></div>
+<div class="note">Most changes to the recording start it again with an empty replay. Save first if there is something you want to keep.</div>
+<div class="cols"><div><h2>Start with Windows</h2><p>Click <b>General</b>.</p><ol class="n"><li><b>Start with Windows</b> starts LuxReplay whenever you turn on your PC.</li><li><b>Start minimized</b> keeps its window closed then, so only the icon next to the clock appears.</li><li><b>Sounds</b> tells you when a replay was saved.</li></ol></div>
+<figure><div class="shot" style="height:48mm"><img src="images/page4.png" alt="The General page"><span class="b" style="left:27.5%;top:15.2mm">1</span><span class="b" style="left:27.5%;top:19.6mm">2</span><span class="b" style="left:27.5%;top:24mm">3</span></div><figcaption>Settings &gt; General</figcaption></figure></div>
+
+<h1 id="video">4. Video and sound</h1>
+<p>LuxReplay starts with good settings for your PC. You only need this page if you want to change something. For settings made for your hardware, see <a href="#ai">chapter 7</a>.</p>
+<div class="cols"><div><h2>Video</h2><ol class="n"><li><b>Monitor:</b> the screen that is recorded.</li><li><b>Resolution</b> and <b>Frame rate:</b> lower values make smaller files and less work for your PC.</li><li><b>Video encoder:</b> the part of your PC that makes the video. Names with NVIDIA, AMD or Intel use your graphics hardware and are usually best for games. x264 uses the processor.</li><li><b>Quality:</b> with <b>Constant QP</b>, a lower number gives a better picture and bigger files.</li></ol><p>The settings below the encoder come from OBS and depend on the encoder. If you get lost, scroll down and click <b>Recommended</b>.</p></div>
+<figure><div class="shot"><img src="images/page1.png" alt="The Video page"><span class="b" style="left:28.3%;top:15.9%">1</span><span class="b" style="left:28.3%;top:31.8%">2</span><span class="b" style="left:28.3%;top:49.7%">3</span><span class="b" style="left:28.3%;top:58.9%">4</span></div><figcaption>Settings &gt; Video</figcaption></figure></div>
+<div class="cols"><div><h2>Sound</h2><ol class="n"><li><b>Desktop sound</b> records your game and everything else you hear.</li><li><b>Microphone</b> is off at first. Tick <b>Record it</b> to have your voice in replays. You can then choose the microphone, its volume, and whether it gets a track of its own.</li></ol></div>
+<figure><div class="shot" style="height:42mm"><img src="images/page2.png" alt="The Audio page"><span class="b" style="left:27.5%;top:15.2mm">1</span><span class="b" style="left:27.5%;top:24mm">2</span></div><figcaption>Settings &gt; Audio</figcaption></figure></div>
+
+<h1 id="overlay">5. The overlay</h1>
+<p>The overlay shows in your game how well it is running. It isn't recorded in your replays.</p>
+<ol><li>Click <b>Overlay</b> in the settings. The first time, click <b>Download</b> to get the measuring tools.</li><li>In your game's video settings, choose <b>borderless</b> or <b>windowed fullscreen</b>. In exclusive fullscreen the game covers the overlay.</li><li>In the game, press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F7</kbd>. If Windows asks for permission, choose <b>Yes</b>.</li><li>Press the same keys again to hide it.</li></ol>
+<div class="cols small"><div><h2>What the numbers mean</h2><table><tr><td>FPS</td><td>Pictures per second. Higher is smoother.</td></tr><tr><td>1% and 0.1% low</td><td>The frame rate in the slowest moments. Much lower than the FPS means the game doesn't feel smooth.</td></tr><tr><td>GPU 3D</td><td>How busy your graphics card is with the game.</td></tr><tr><td>GPU encoder</td><td>How busy its video part is with recording.</td></tr><tr><td>CPU, RAM</td><td>How busy the processor is, and how much memory is in use.</td></tr><tr><td>LuxReplay</td><td>What LuxReplay itself uses.</td></tr><tr><td>Below that</td><td>Your recording settings, and whether any frames were lost in the replay.</td></tr></table></div>
+<figure><div class="shot" style="background:#000"><img src="images/hud.png" alt="The overlay"></div><figcaption>The overlay</figcaption></figure></div>
+<div class="cols small"><div><h2>Micro stutter warning</h2><p>A micro stutter is a tiny hitch: one picture takes much longer than usual. LuxReplay then shows a short warning at the top of the screen, which goes away after a few seconds.</p></div><figure style="margin-top:6mm"><div class="shot" style="background:#000"><img src="images/stutter.png" alt="The micro stutter warning"></div></figure></div>
+<div class="cols"><div><h2>Change the overlay</h2><ol class="n"><li><b>Show or hide:</b> the overlay's keys.</li><li><b>Corner:</b> where it sits on your screen.</li><li><b>Besides the frame rate:</b> untick what you don't want to see.</li><li><b>Micro stutters:</b> turn the warning off, or keep it on while the overlay is hidden.</li><li><b>Measure as administrator:</b> leave this on. Without it, there is usually no frame rate.</li></ol></div>
+<figure><div class="shot" style="height:82mm"><img src="images/page3.png" alt="The Overlay page"><span class="b" style="left:28.3%;top:34.7mm">1</span><span class="b" style="left:28.3%;top:47.9mm">2</span><span class="b" style="left:28.3%;top:52.2mm">3</span><span class="b" style="left:28.3%;top:61mm">4</span><span class="b" style="left:28.3%;top:67.2mm">5</span></div><figcaption>Settings &gt; Overlay</figcaption></figure></div>
+
+<h1 id="test">6. Test My Game</h1>
+<p>This test shows what recording costs in your game. LuxReplay measures your game once without and once with recording, then compares the two. It takes a little over a minute, and you don't need to open the overlay.</p>
+<div class="note"><b>Before you start:</b> save your replay if you want to keep it, because the test empties it. If your game has a frame rate limit or V-Sync, turn it off for the test, or it can hide the difference.</div>
+<div class="two"><div><ol class="n"><li>In the settings, click <b>Overlay</b>, then <b>Test My Game</b>.</li><li>Click <b>Start</b>. If Windows asks for permission, choose <b>Yes</b>.</li><li>Wait for <b>"Ready. Now go to your game."</b></li></ol></div><figure><div class="shot" style="height:61mm"><img src="images/guide.png" alt="The guide to the test" style="width:128%;margin:-36mm 0 0 -14%"><span class="b" style="left:3%;top:45mm">2</span></div></figure></div>
+<div class="two"><div><ol class="n" style="counter-reset:n 3"><li>Open your game and go where you can move around, such as a firing range.</li><li>A message at the top of the game tells you which key to press. It is usually <kbd>F8</kbd>. Press it.</li></ol></div><figure><div class="shot" style="background:#000"><img src="images/press.png" alt="Press F8 to start"></div></figure></div>
+<div class="two"><div><ol class="n" style="counter-reset:n 5"><li>Get ready during the countdown. Then the message disappears and the test measures. Keep moving until it is back.</li></ol></div><figure><div class="shot" style="background:#000"><img src="images/count1.png" alt="The first countdown"></div></figure></div>
+<div class="two"><div><ol class="n" style="counter-reset:n 6"><li>LuxReplay turns recording on and counts down again. Do the same things as before, so that the comparison is fair.</li></ol></div><figure><div class="shot" style="background:#000"><img src="images/count2.png" alt="The second countdown"></div></figure></div>
+<div class="two"><div><ol class="n" style="counter-reset:n 7"><li>The result appears in your game, and also in LuxReplay's window. Press the same key to close it.</li></ol><h2>Read the result</h2><ul><li>The last column shows what recording changes. Red means worse.</li><li>A few percent can be chance. Run the test twice to be sure.</li><li>If recording costs too much, try the "Low Latency" preset from the next chapter and test again.</li></ul><p>To stop a test early, press the same key during it.</p></div><figure><div class="shot" style="background:#000"><img src="images/result.png" alt="The result of the test"></div><figcaption>An example result</figcaption></figure></div>
+
+<h1 id="ai">7. Ask an AI for settings</h1>
+<p>An AI such as ChatGPT or Claude can suggest settings for your PC. LuxReplay writes a file with your hardware and your question, and a small window leads you through the rest.</p>
+<div class="two"><div><ol class="n"><li>In the settings, click <b>Presets</b>, then <b>Ask AI...</b></li><li>Click the AI you want to ask. It opens in your browser. You may need to sign in there first.</li></ol><p>Every AI gives different answers, and none is the one right answer. You can ask several and compare.</p></div><figure><div class="shot" style="height:59mm"><img src="images/choose.png" alt="Choosing an AI" style="width:128%;margin:-33mm 0 0 -14%"><span class="b" style="left:5%;top:38mm">2</span></div></figure></div>
+<div class="two"><div><ol class="n" style="counter-reset:n 2"><li>A folder opens below the small window. Hold the left mouse button down on the file <b>LuxReplay for AI</b>, drag it onto the AI's page in your browser, and let go.</li><li>Type <b>Follow this file</b> in the chat and press <kbd>Enter</kbd>.</li><li>Click <b>I have sent it</b>.</li></ol></div><figure><div class="shot"><img src="images/ask1.png" alt="Step 1: give the file to the AI"><span class="b" style="left:39%;top:82.2%">5</span></div></figure></div>
+<div class="two"><div><ol class="n" style="counter-reset:n 5"><li>Wait for the answer. It has a box with the presets. Click <b>Copy</b> at the corner of that box. The names then appear in green.</li><li>Click <b>Next</b>.</li></ol><p><b>No such box in the answer?</b> Click <b>There is no such box</b>, click into the chat, press <kbd>Ctrl</kbd> + <kbd>V</kbd> and then <kbd>Enter</kbd>. This asks the AI for it.</p></div><figure><div class="shot"><img src="images/ask2b.png" alt="Step 2: the presets were found"><span class="b" style="left:36%;top:85.1%">7</span></div></figure></div>
+<div class="two"><div><ol class="n" style="counter-reset:n 7"><li>Click <b>Use</b> next to a preset. <b>Balanced</b> is a good start. Then click <b>Done</b>.</li></ol><ul><li><b>Low Latency:</b> the smallest effect on your game.</li><li><b>Balanced:</b> good quality with little effect.</li><li><b>High Quality:</b> the best picture.</li></ul></div><figure><div class="shot"><img src="images/ask3.png" alt="Step 3: choose a preset"><span class="b" style="left:2.5%;top:25%">8</span></div></figure></div>
+<div class="note"><b>Your privacy:</b> the file is plain text that you can read first. It has your hardware and recording settings but no names, folders or hotkeys. If you have tested a game, the result and the game's file name are in it. LuxReplay sends nothing itself: the AI only gets the file when you put it into the chat.</div>
+
+<h1 id="presets">8. Presets</h1>
+<div class="cols"><div><p>A preset remembers your recording settings, so you can switch between games with one click. Hotkeys, folders, sound devices and the overlay stay as they are.</p>
+<ol class="n"><li><b>Save your own:</b> set everything up as you like, type a name such as "Apex", and click <b>Save</b>.</li><li><b>Import...</b> adds a preset file that someone gave you. Its name ends in <b>.lrp</b>. If you used the installer, you can also double-click it.</li><li><b>Use</b> switches to a preset. This starts the recording again with an empty replay.</li><li><b>Show file</b> opens the folder with the preset, so you can send it to a friend.</li><li><b>Delete</b> moves it to the recycle bin.</li></ol>
+<p>If a preset has settings that your PC can't use, LuxReplay leaves them out and tells you which.</p></div>
+<figure><div class="shot"><img src="images/presets.png" alt="The Presets page"><span class="b" style="left:30.5%;top:25.2%">1</span><span class="b" style="left:7.5%;top:33%">2</span><span class="b" style="left:70.5%;top:52.6%">3</span><span class="b" style="left:80%;top:52.6%">4</span><span class="b" style="left:93.5%;top:52.6%">5</span></div><figcaption>Settings &gt; Presets</figcaption></figure></div>
+<div class="note">Do your current settings work well? Save them as a preset before you try others. Then you can always go back.</div>
+
+<h1 id="help">9. If something doesn't work</h1>
+<table><tr><th style="width:36%">Problem</th><th>What to do</th></tr>
+<tr><td>Nothing happens when I press the save keys</td><td>Open the settings. Is the dot at the top green? If LuxReplay is paused, continue recording. If another program uses the same keys, choose others under <b>Replay</b>.</td></tr>
+<tr><td>"LuxReplay isn't running"</td><td>Start LuxReplay from the Windows Start menu.</td></tr>
+<tr><td>I can't see the overlay in my game</td><td>Choose borderless or windowed fullscreen in the game's video settings.</td></tr>
+<tr><td>The overlay shows no FPS</td><td>Tick <b>Measure as administrator</b> under <b>Overlay</b>, and choose <b>Yes</b> when Windows asks.</td></tr>
+<tr><td>Windows never asks for permission, and there is no FPS</td><td>User Account Control may be turned off on your PC. Exit LuxReplay, right-click it and choose <b>Run as administrator</b>.</td></tr>
+<tr><td>There is no CPU temperature</td><td>It needs an extra driver, PawnIO, from pawnio.eu. Everything else works without it.</td></tr>
+<tr><td>The test shows no difference</td><td>That can be good news. But check that no frame rate limit or V-Sync was on.</td></tr>
+<tr><td>My replays are shorter than I set</td><td>They don't fit into the memory. Choose a shorter length or a lower quality, or allow more memory under <b>Replay</b>.</td></tr>
+<tr><td>My game runs worse while recording</td><td>Use a "Low Latency" preset, or lower the resolution or frame rate under <b>Video</b>.</td></tr>
+<tr><td>The AI's presets aren't found</td><td>Copy the whole box again. If you downloaded a file, click <b>Choose a file...</b></td></tr>
+<tr><td>My settings are a mess</td><td>Click <b>Recommended</b> at the bottom of the <b>Video</b> page.</td></tr></table>
+<h2>Remove LuxReplay</h2><p>Open the Windows settings, then <b>Apps &gt; Installed apps</b>, find LuxReplay and choose <b>Uninstall</b>. Your saved replays are never deleted.</p>
+<h2>More help</h2><p>Report a problem at github.com/LucidLuxxx/LuxReplay/issues.</p>
+</body></html>

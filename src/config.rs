@@ -16,6 +16,8 @@ pub struct Config {
     pub replay_seconds: u32,
     /// The replay is shorter than that if it would need more memory.
     pub max_memory_mb: u32,
+    /// Instead, as much as this PC can spare; see `memory_mb`.
+    pub max_memory_auto: bool,
     pub save_dir: String,
     pub file_prefix: String,
     pub container: String,
@@ -60,14 +62,21 @@ pub struct Config {
     pub overlay_gpu: bool,
     pub overlay_cpu: bool,
     pub overlay_recording: bool,
+    /// Warn about micro stutters, and go on with it while the overlay is hidden.
+    pub stutter_warning: bool,
+    pub stutter_hidden: bool,
+    /// How long Test My Game measures, without and again with recording.
+    pub test_seconds: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 pub enum Color {
+    #[serde(alias = "NV12")]
     Nv12,
     I444,
     P010,
     /// HDR, 10 bits.
+    #[serde(alias = "HDR")]
     Hdr,
 }
 
@@ -107,6 +116,7 @@ impl Default for Config {
         Config {
             replay_seconds: 60,
             max_memory_mb: 2048,
+            max_memory_auto: true,
             save_dir: videos().join("LuxReplay").display().to_string(),
             file_prefix: "Replay".into(),
             container: "mp4".into(),
@@ -138,14 +148,26 @@ impl Default for Config {
             overlay_gpu: true,
             overlay_cpu: true,
             overlay_recording: true,
+            stutter_warning: true,
+            stutter_hidden: false,
+            test_seconds: 30,
         }
     }
 }
 
 fn videos() -> PathBuf {
+    known(&windows::Win32::UI::Shell::FOLDERID_Videos, "Videos")
+}
+
+pub fn documents() -> PathBuf {
+    known(&windows::Win32::UI::Shell::FOLDERID_Documents, "Documents")
+}
+
+/// One of the user's folders, which may have been moved elsewhere.
+fn known(id: &windows::core::GUID, usual: &str) -> PathBuf {
     use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
     unsafe {
-        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) {
+        if let Ok(p) = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) {
             let path = p.to_string();
             CoTaskMemFree(Some(p.0 as _));
             if let Ok(path) = path {
@@ -153,7 +175,7 @@ fn videos() -> PathBuf {
             }
         }
     }
-    std::env::var("USERPROFILE").map(|p| PathBuf::from(p).join("Videos")).unwrap_or_else(|_| ".".into())
+    std::env::var("USERPROFILE").map(|p| PathBuf::from(p).join(usual)).unwrap_or_else(|_| ".".into())
 }
 
 pub fn dir() -> PathBuf {
@@ -174,15 +196,25 @@ impl Config {
     /// A value that makes no sense costs only that one setting.
     fn parse(text: &str) -> Option<Config> {
         let given: Values = serde_json::from_str(text).ok()?;
-        let mut all = serde_json::to_value(Config::default()).ok()?;
+        // Before there was an automatic limit, another number than the usual one was the user's choice.
+        let chosen = !given.contains_key("max_memory_auto") && given.get("max_memory_mb").is_some_and(|m| *m != 2048);
+        let mut c = Config::default().with(given).0;
+        c.max_memory_auto &= !chosen;
+        Some(c)
+    }
+
+    /// With these values in it, and the names of those that made no sense.
+    pub fn with(&self, given: Values) -> (Config, Vec<String>) {
+        let (mut config, mut wrong) = (self.clone(), Vec::new());
         for (key, value) in given {
-            let mut with = all.clone();
-            with[&key] = value;
-            if serde_json::from_value::<Config>(with.clone()).is_ok() {
-                all = with;
+            let mut all = serde_json::to_value(&config).unwrap_or_default();
+            all[&key] = value;
+            match serde_json::from_value(all) {
+                Ok(c) => config = c,
+                Err(_) => wrong.push(key),
             }
         }
-        serde_json::from_value(all).ok()
+        (config, wrong)
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -201,6 +233,7 @@ impl Config {
         self.max_memory_mb = self.max_memory_mb.clamp(64, 65536);
         self.overlay_live_seconds = self.overlay_live_seconds.clamp(1, 60);
         self.overlay_seconds = self.overlay_seconds.clamp(5, 300).max(self.overlay_live_seconds);
+        self.test_seconds = self.test_seconds.clamp(10, 300);
         self.fps = self.fps.clamp(1, 240);
         self.mic_volume_percent = self.mic_volume_percent.min(1000);
         if self.height != 0 {
@@ -214,6 +247,11 @@ impl Config {
         }
         // libobs puts these into a file name and would take % for a placeholder.
         self.file_prefix.retain(|c| !r#"\/:*?"<>|%"#.contains(c) && !c.is_control());
+    }
+
+    /// The most memory the replay may take. It only takes what it needs, so a high limit costs nothing by itself.
+    pub fn memory_mb(&self) -> u32 {
+        if self.max_memory_auto { automatic_memory(crate::hardware::memory_mb()) } else { self.max_memory_mb }
     }
 
     /// Whether the recorder has to start anew for the other settings.
@@ -232,6 +270,9 @@ impl Config {
             overlay_gpu: d.overlay_gpu,
             overlay_cpu: d.overlay_cpu,
             overlay_recording: d.overlay_recording,
+            stutter_warning: d.stutter_warning,
+            stutter_hidden: d.stutter_hidden,
+            test_seconds: d.test_seconds,
             ..c.clone()
         };
         only_recording(self) == only_recording(other)
@@ -242,6 +283,15 @@ impl Config {
     pub fn settings_of(&mut self, encoder: &str) -> &mut Values {
         self.encoder_settings.entry(encoder.into()).or_insert_with(|| for_recording(encoder))
     }
+}
+
+/// A quarter of the PC's memory: the game and Windows need the rest.
+fn automatic_memory(all_mb: u64) -> u32 {
+    (all_mb / 4).clamp(512, 16384) as u32
+}
+
+pub fn downloads() -> PathBuf {
+    known(&windows::Win32::UI::Shell::FOLDERID_Downloads, "Downloads")
 }
 
 /// Constant quality instead of 2500 Kbps, and a keyframe every two seconds: a replay starts at one, so with OBS's
@@ -291,6 +341,15 @@ mod tests {
         let c = Config::parse(r#"{"fps": "many", "replay_seconds": 90, "unknown": 1, "hotkey": {"key": 65}}"#).unwrap();
         assert_eq!((c.fps, c.replay_seconds, c.hotkey), (60, 90, Hotkey { key: 65, ..Default::default() }));
         assert!(Config::parse("not json").is_none());
+    }
+
+    #[test]
+    fn the_memory_limit_is_automatic_unless_one_was_chosen() {
+        assert_eq!([2000, 16384, 32700, 131072].map(automatic_memory), [512, 4096, 8175, 16384]);
+        let auto = |t: &str| Config::parse(t).unwrap().max_memory_auto;
+        assert!(auto("{}") && auto(r#"{"max_memory_mb": 2048}"#) && auto(r#"{"max_memory_mb": 6000, "max_memory_auto": true}"#));
+        assert!(!auto(r#"{"max_memory_mb": 6000}"#));
+        assert_eq!(Config { max_memory_auto: false, max_memory_mb: 700, ..Default::default() }.memory_mb(), 700);
     }
 
     #[test]

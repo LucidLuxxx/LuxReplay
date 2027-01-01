@@ -153,7 +153,7 @@ impl Recorder {
             "allow_spaces": true,
             // OBS drops everything before the last keyframe that still fits, so this is never shorter than asked for.
             "max_time_sec": cfg.replay_seconds as i64 + keyframe_distance,
-            "max_size_mb": cfg.max_memory_mb,
+            "max_size_mb": cfg.memory_mb(),
         });
         let output = obs
             .replay_buffer(OutputInfo::new("replay_buffer", "replay", Some(data(&obs, output_settings.as_object().cloned().unwrap_or_default())?), None))

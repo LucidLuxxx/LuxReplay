@@ -88,6 +88,30 @@ fn defaults_with_a_second_track() {
     println!("{:?}", record("length", &cfg, 12).unwrap());
 }
 
+/// With what the encoders of this PC really have. The file stays in `test-replays`, to read.
+#[test]
+#[ignore = "needs OBS"]
+fn the_file_for_an_ai_and_its_presets_fit_this_pc() {
+    use crate::{ask, config::for_recording, hardware, options::{form, Found}, preset};
+    let obs = start_obs(ObsVideoInfoBuilder::new().build(), "test-ai.log").unwrap();
+    let (video, audio) = (encoders(&obs, EncoderKind::Video).unwrap(), encoders(&obs, EncoderKind::Audio).unwrap());
+    let forms: std::collections::HashMap<_, _> = video.iter().chain(&audio).map(|e| (e.0.clone(), form(&obs, &e.0, for_recording(&e.0)).unwrap())).collect();
+    for (encoder, f) in &forms {
+        let (good, wrong) = preset::check(&f.properties, &for_recording(encoder));
+        println!("{encoder}: {} settings, {} recommended, not there: {wrong:?}", f.values.len(), good.len());
+    }
+    let mut cfg = Config { video_encoder: crate::recorder::best(&video).unwrap().into(), ..Default::default() };
+    for e in [cfg.video_encoder.clone(), cfg.audio_encoder.clone()] {
+        let (_, wrong) = preset::check(&forms[&e].properties, cfg.settings_of(&e));
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+    let found = Found { best: String::new(), video, audio, speakers: vec![], microphones: vec![] };
+    let text = ask::text(&hardware::scan(), &cfg, &found, &forms, None);
+    std::fs::create_dir_all(folder()).unwrap();
+    std::fs::write(folder().join("for-ai.txt"), &text).unwrap();
+    println!("{} KB", text.len() / 1024);
+}
+
 #[test]
 #[ignore = "changes the registry for a moment"]
 fn starting_with_windows_can_be_switched() {

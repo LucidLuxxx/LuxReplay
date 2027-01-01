@@ -2,18 +2,19 @@
 
 use crate::config::{Color, Config, Corner, Hotkey, CONTAINERS};
 use crate::options::{entry, Form, Found, Named, Options, Tell};
-use crate::{autostart, monitors, runtime, tools, tray};
+use crate::{autostart, monitors, runtime, shell, tools, tray};
 use eframe::egui::{self, Color32, Margin, RichText};
 use libobs_wrapper::capabilities::{ListType, NumberControl, PropertyKind, PropertyMetadata, TextInfoType, TextType};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::*;
-use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow};
+use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+mod helper;
+mod presets;
 
 /// Internal argument.
 pub const ARG: &str = "--window";
@@ -46,6 +47,7 @@ enum Page {
     Video,
     Audio,
     Overlay,
+    Presets,
     General,
 }
 
@@ -65,6 +67,9 @@ struct Window {
     forms: HashMap<String, Form>,
     /// What was asked last for an encoder and hasn't been answered.
     asked: HashMap<String, crate::config::Values>,
+    /// Encoders that libobs says nothing about.
+    no_forms: HashSet<String>,
+    presets: presets::State,
     problem: Option<String>,
     installing: Option<Receiver<Result<(), String>>>,
     /// The overlay's tools.
@@ -92,7 +97,7 @@ impl Window {
         let mut page = Page::Replay;
         #[cfg(debug_assertions)] // development aid: the page to open
         if let Ok(p) = std::env::var("LUXREPLAY_PAGE") {
-            page = [Page::Replay, Page::Video, Page::Audio, Page::Overlay, Page::General][p.parse::<usize>().unwrap_or(0) % 5];
+            page = [Page::Replay, Page::Video, Page::Audio, Page::Overlay, Page::Presets, Page::General][p.parse::<usize>().unwrap_or(0) % 6];
         }
         let mut w = Window {
             page,
@@ -106,6 +111,8 @@ impl Window {
             found: None,
             forms: HashMap::new(),
             asked: HashMap::new(),
+            no_forms: HashSet::new(),
+            presets: Default::default(),
             problem: None,
             installing: None,
             fetching: None,
@@ -144,6 +151,12 @@ impl Window {
                         self.asked.remove(&encoder);
                     }
                     self.forms.insert(encoder, f);
+                }
+                Tell::NoForm(encoder, e) => {
+                    if encoder == self.cfg.video_encoder || encoder == self.cfg.audio_encoder {
+                        self.problem = Some(e);
+                    }
+                    self.no_forms.insert(encoder);
                 }
                 Tell::Failed(e) => self.problem = Some(e),
             }
@@ -197,7 +210,12 @@ impl Window {
             ui.add(egui::Slider::new(&mut c.replay_seconds, 5..=1200).logarithmic(true).custom_formatter(|v, _| length(v as u32)).custom_parser(seconds));
         });
         row(ui, "Most memory to use", "The replay is kept in memory. If it needs more than this, it gets shorter.", |ui| {
-            ui.add(egui::DragValue::new(&mut c.max_memory_mb).range(64..=65536).speed(16).suffix(" MB"));
+            ui.checkbox(&mut c.max_memory_auto, "Automatic");
+            if c.max_memory_auto {
+                ui.weak(format!("Up to {:.0} GB on this PC", c.memory_mb() as f32 / 1024.0));
+            } else {
+                ui.add(egui::DragValue::new(&mut c.max_memory_mb).range(64..=65536).speed(16).suffix(" MB"));
+            }
         });
         hotkey(ui, "Save hotkey", 1, &mut c.hotkey, &mut self.choosing_hotkey);
         hotkey(ui, "Pause hotkey", 3, &mut c.pause_hotkey, &mut self.choosing_hotkey);
@@ -205,7 +223,7 @@ impl Window {
         row(ui, "Folder", "", |ui| {
             ui.add(egui::TextEdit::singleline(&mut c.save_dir).desired_width(FIELD - 90.0));
             if ui.button("Browse...").clicked() {
-                if let Some(d) = pick_folder(&c.save_dir) {
+                if let Some(d) = shell::pick_folder(&c.save_dir) {
                     c.save_dir = d;
                 }
             }
@@ -298,13 +316,18 @@ impl Window {
         self.encoder(ui, false);
     }
 
+    fn fetch_tools(&mut self) {
+        if self.fetching.is_none() {
+            let (tx, rx) = channel();
+            self.fetching = Some(rx);
+            self.tools_problem = None;
+            std::thread::spawn(move || tx.send(tools::install()));
+        }
+    }
+
     fn overlay(&mut self, ui: &mut egui::Ui) {
         ui.label("Shows over your game how it runs and what the recording costs. Figures are averages of the last seconds in the game: time in other windows doesn't count, and they start anew when you change the recording settings.");
         ui.add_space(6.0);
-        if let Some(done) = self.fetching.as_ref().and_then(|r| r.try_recv().ok()) {
-            self.fetching = None;
-            self.tools_problem = done.err();
-        }
         if !tools::ready() {
             ui.label("It measures with PresentMon and LibreHardwareMonitor, two open-source projects. They are downloaded once from their official releases on GitHub (8 MB).");
             ui.horizontal(|ui| {
@@ -313,16 +336,14 @@ impl Window {
                     ui.weak("Downloading...");
                     ui.ctx().request_repaint_after(Duration::from_millis(200));
                 } else if ui.button("Download").clicked() {
-                    let (tx, rx) = channel();
-                    self.fetching = Some(rx);
-                    self.tools_problem = None;
-                    std::thread::spawn(move || tx.send(tools::install()));
+                    self.fetch_tools();
                 }
             });
             if let Some(p) = &self.tools_problem {
                 ui.colored_label(red(ui), p);
             }
         }
+        self.test_button(ui);
         ui.separator();
         let c = &mut self.cfg;
         hotkey(ui, "Show or hide", 2, &mut c.overlay_hotkey, &mut self.choosing_hotkey);
@@ -345,6 +366,16 @@ impl Window {
             ui.checkbox(&mut c.overlay_gpu, "Graphics card");
             ui.checkbox(&mut c.overlay_cpu, "Processor, memory");
             ui.checkbox(&mut c.overlay_recording, "Recording");
+        });
+        row(ui, "Test My Game measures", "Once without and once with recording. Longer is more reliable.", |ui| {
+            for s in [15, 30, 60, 120] {
+                ui.selectable_value(&mut c.test_seconds, s, format!("{s} s"));
+            }
+        });
+        row(ui, "Micro stutters", "Single frames that take much longer than those before them. The warning appears at the top of the screen and goes away by itself.", |ui| {
+            ui.checkbox(&mut c.stutter_warning, "Show a warning");
+            ui.add_enabled(c.stutter_warning, egui::Checkbox::new(&mut c.stutter_hidden, "Also while the overlay is hidden"))
+                .on_hover_text("From the first time you show the overlay. The measuring goes on until you exit LuxReplay.");
         });
         ui.separator();
         row(ui, "Admin rights", "", |ui| {
@@ -466,6 +497,11 @@ impl eframe::App for Window {
             egui::CentralPanel::default().show(ui, |ui| self.setup(ui));
             return;
         }
+        if let Some(done) = self.fetching.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.fetching = None;
+            self.tools_problem = done.err();
+        }
+        self.presets_go_on(&ui.ctx().clone());
         let frame = |ui: &egui::Ui| egui::Frame::new().inner_margin(Margin::symmetric(18, 12)).fill(ui.visuals().panel_fill);
         let recorder = tray::running();
         let state = recorder.map_or("LuxReplay isn't running".into(), tray::state);
@@ -482,7 +518,7 @@ impl eframe::App for Window {
                             if ui.add_enabled(recording, egui::Button::new("Save replay")).clicked() {
                                 tray::order(r, tray::SAVE);
                             }
-                            if ui.button(if state == "Paused" { "Resume" } else { "Pause" }).clicked() {
+                            if ui.button(if state.starts_with("Paused") { "Resume" } else { "Pause" }).clicked() {
                                 tray::order(r, tray::PAUSE);
                             }
                         }
@@ -497,7 +533,7 @@ impl eframe::App for Window {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                for (p, name) in [(Page::Replay, "Replay"), (Page::Video, "Video"), (Page::Audio, "Audio"), (Page::Overlay, "Overlay"), (Page::General, "General")] {
+                for (p, name) in [(Page::Replay, "Replay"), (Page::Video, "Video"), (Page::Audio, "Audio"), (Page::Overlay, "Overlay"), (Page::Presets, "Presets"), (Page::General, "General")] {
                     if ui.selectable_value(&mut self.page, p, RichText::new(name).size(15.0)).clicked() {
                         self.choosing_hotkey = None;
                     }
@@ -519,10 +555,13 @@ impl eframe::App for Window {
                 Page::Video => self.video(ui),
                 Page::Audio => self.audio(ui),
                 Page::Overlay => self.overlay(ui),
+                Page::Presets => self.presets(ui),
                 Page::General => self.general(ui),
             });
         });
-        self.apply_changes(&ui.ctx().clone());
+        let ctx = ui.ctx().clone();
+        self.dialogs(&ctx);
+        self.apply_changes(&ctx);
         // The state comes from another process, which doesn't say when it changes.
         ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
@@ -531,15 +570,23 @@ impl eframe::App for Window {
 impl Window {
     /// Settings that can't work together, before they cost a replay.
     fn clash(&self) -> Option<String> {
+        self.clash_of(&self.cfg)
+    }
+
+    fn clash_of(&self, cfg: &Config) -> Option<String> {
         let f = self.found.as_ref()?;
         let codec = |list: &[(String, String, String)], id: &str| list.iter().find(|e| e.0 == id).map(|e| e.2.clone());
-        let (v, a) = (codec(&f.video, &self.cfg.video_encoder)?, codec(&f.audio, &self.cfg.audio_encoder)?);
-        crate::config::clash(&self.cfg, &v, &a)
+        let (v, a) = (codec(&f.video, &cfg.video_encoder)?, codec(&f.audio, &cfg.audio_encoder)?);
+        crate::config::clash(cfg, &v, &a)
     }
 }
 
 fn red(ui: &egui::Ui) -> Color32 {
-    if ui.visuals().dark_mode { Color32::from_rgb(250, 125, 115) } else { Color32::from_rgb(190, 40, 30) }
+    red_of(ui.ctx())
+}
+
+fn red_of(ctx: &egui::Context) -> Color32 {
+    if ctx.global_style().visuals.dark_mode { Color32::from_rgb(250, 125, 115) } else { Color32::from_rgb(190, 40, 30) }
 }
 
 fn start_recorder() {
@@ -702,22 +749,6 @@ fn properties(ui: &mut egui::Ui, list: &[PropertyMetadata], values: &HashMap<Str
                 }
             });
         });
-    }
-}
-
-fn pick_folder(current: &str) -> Option<String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        dialog.SetOptions(dialog.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST).ok()?;
-        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(current), None::<&IBindCtx>) {
-            let _ = dialog.SetFolder(&item);
-        }
-        dialog.Show(Some(GetForegroundWindow())).ok()?; // cancelling is an error
-        let name = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path = name.to_string().ok();
-        CoTaskMemFree(Some(name.0 as _));
-        path.filter(|p| !p.is_empty())
     }
 }
 

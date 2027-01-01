@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.1.0
+
+- **Micro stutter warning:** while the overlay runs, a short warning appears at the top of the screen when single frames take much longer than those before them. It goes away after 2.5 seconds unless there are more. Under Settings > Overlay it can be switched off, or go on while the overlay is hidden.
+- **Test My Game** (Settings > Overlay): measures your game without and with recording, for the same time each, and shows both side by side. Click Start and follow the message in your game. It has a key of its own, pauses and starts the recording by itself, and shows nothing while it measures.
+- **Presets** (Settings > Presets): save your recording settings as `.lrp` files, use them again, and import those of others. With the installer, a double click on such a file adds it.
+- **Ask AI** (Settings > Presets): writes a file with your hardware, your settings, what your encoders can do and a question for an AI, and opens the AI you choose. A small window on top leads through it step by step, and the presets are found as soon as you copy or download them.
+- **Your PC** (Settings > Presets): graphics card, processor, memory, drives, monitors and Windows version.
+- **Automatic memory:** "Most memory to use" is now a quarter of your PC's memory (at most 16 GB) unless you set it yourself. A limit you had changed stays.
+- **User manual:** a PDF with pictures that explains everything step by step. The installer adds it to the Start menu.
+- "Measure as administrator" now applies at once. Before, the frame rate could stay missing until LuxReplay was started again.
+
 ## 2.0.0
 
 LuxReplay was rewritten from scratch as a small app around OBS's own replay buffer.

@@ -9,13 +9,15 @@
 
 mod paint;
 mod stats;
+mod trial;
 
 pub use stats::Recording;
+pub use trial::{Report, Status};
 
 use crate::config::{Config, Corner};
-use crate::{monitors, tools};
-use paint::{bitmap, render, span, Color, Image, Row, Size, Span, DIM, WHITE};
-use stats::{Game, Reader, Rolling, Summary};
+use crate::{monitors, tools, tray};
+use paint::{bitmap, render, render_from, span, Color, Image, Row, Size, Span, DIM, WHITE};
+use stats::{Game, Reader, Rolling, Stutters, Summary};
 use std::io::{BufRead, BufReader};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
@@ -23,12 +25,15 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
-use windows::core::{w, Result, HSTRING};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use trial::{Do, Trial};
+use windows::core::{w, Result, HSTRING, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -39,8 +44,19 @@ const SETTLE_BACK: u32 = 2;
 const COMPARABLE: usize = 8;
 /// The helper goes on for so long after the overlay was hidden.
 const KEEP: Duration = Duration::from_secs(600);
+const CANCELLED: &str = "The test was cancelled.";
+/// By then the helper has said if it can't measure.
+const READY: u32 = 3;
+/// Frames in a second that a game has, and hardly anything else.
+const PLAYING: usize = 20;
 /// How long something is shown although no game is in front.
 const NOTICE: Duration = Duration::from_secs(8);
+/// A warning about stutter goes away so long after the last one.
+const WARNING: Duration = Duration::from_millis(2500);
+/// A test that was asked for, but not started, is forgotten after this time.
+const ARMED: Duration = Duration::from_secs(1800);
+/// The results of a test stay in the game for so long. (LuxReplay's window has them too.)
+const RESULTS: Duration = Duration::from_secs(180);
 
 const GREEN: Color = [120, 220, 140];
 const ORANGE: Color = [245, 175, 95];
@@ -57,10 +73,16 @@ pub enum Tell {
     /// What is being recorded: the encoder, and its settings line by line. Empty if nothing is.
     Recording(Vec<String>),
     Stats(Recording),
-    /// From the helper.
-    Line(String),
+    /// The recorder has ended because it was told to.
+    Stopped,
+    /// Test My Game, with the name of the key that starts it in the game: it has one of its own, for as long as needed.
+    Test(String),
+    TestKey,
+    CancelTest,
+    /// From helper number n.
+    Line(u32, String),
     /// The helper didn't start (or has ended, without a reason).
-    Helper(Option<String>),
+    Helper(u32, Option<String>),
 }
 
 pub struct Overlay(Sender<Tell>);
@@ -86,6 +108,9 @@ fn run(rx: Receiver<Tell>, tx: Sender<Tell>, cfg: Config) {
         on: false,
         hidden: Instant::now(),
         helper: None,
+        number: 0,
+        admin: false,
+        seconds: 0,
         reader: Reader::default(),
         recording: Vec::new(),
         stats: None,
@@ -97,11 +122,20 @@ fn run(rx: Receiver<Tell>, tx: Sender<Tell>, cfg: Config) {
         rolling: Rolling::new(cfg.overlay_live_seconds, cfg.overlay_seconds),
         before: None,
         problem: None,
+        stutters: Stutters::default(),
+        warned: None,
+        warning: None,
+        armed: None,
+        trial: None,
+        report: None,
+        test_key: String::new(),
+        presented: 0,
+        message: None,
         cfg,
     };
     loop {
         // Asleep until it is wanted.
-        let wait = if s.on || s.helper.is_some() { Duration::from_millis(100) } else { Duration::from_secs(3600) };
+        let wait = if s.shown() || s.helper.is_some() { Duration::from_millis(100) } else { Duration::from_secs(3600) };
         match rx.recv_timeout(wait) {
             Ok(t) => s.hear(t),
             Err(RecvTimeoutError::Timeout) => {}
@@ -125,6 +159,12 @@ struct State {
     hidden: Instant,
     /// Set to true it ends the helper.
     helper: Option<Arc<AtomicBool>>,
+    /// Counts the helpers, as the last one may still have something to say.
+    number: u32,
+    /// It was started with admin rights.
+    admin: bool,
+    /// How many it has measured.
+    seconds: u32,
     reader: Reader,
     recording: Vec<String>,
     stats: Option<Recording>,
@@ -140,11 +180,42 @@ struct State {
     /// The figures with the settings before the current ones.
     before: Option<Game>,
     problem: Option<String>,
+    stutters: Stutters,
+    /// The last stutter, while there is a warning.
+    warned: Option<Instant>,
+    warning: Option<Window>,
+    /// Test My Game: asked for, running, and done.
+    armed: Option<Instant>,
+    trial: Option<Trial>,
+    report: Option<(Report, Instant)>,
+    /// What starts it, cancels it and closes the results; empty without a test.
+    test_key: String,
+    /// Frames of the program in front in the last second, before the test.
+    presented: usize,
+    /// Shown for a while instead of the figures.
+    message: Option<(String, Instant)>,
 }
 
 impl State {
     fn hear(&mut self, t: Tell) {
         match t {
+            Tell::Test(key) => self.arm(key),
+            Tell::CancelTest => {
+                if self.trial.is_some() {
+                    self.end_test(Some(CANCELLED.into()));
+                } else if self.armed.take().is_some() {
+                    Status::Failed(CANCELLED.into()).save();
+                    self.draw();
+                }
+            }
+            Tell::TestKey if self.trial.is_some() => self.end_test(Some(CANCELLED.into())),
+            Tell::TestKey | Tell::Toggle if self.report.is_some() => {
+                self.report = None;
+                self.draw();
+            }
+            Tell::TestKey => self.begin_test(),
+            // (It would be in the way of the measuring.)
+            Tell::Toggle if self.trial.is_some() => {}
             Tell::Toggle => {
                 self.on = !self.on;
                 if self.on {
@@ -152,20 +223,33 @@ impl State {
                     self.notice = Some(Instant::now());
                     self.settle = SETTLE_BACK;
                     if self.helper.is_none() {
-                        self.start_helper();
+                        self.start_helper(self.cfg.overlay_admin);
                     }
-                } else {
-                    self.hidden = Instant::now();
                 }
                 self.draw();
             }
             Tell::Config(c) => {
+                if self.trial.is_some() && !c.records_like(&self.cfg) {
+                    self.end_test(Some("The test was cancelled because the recording settings have changed.".into()));
+                }
                 self.rolling.length = c.overlay_seconds.max(1) as usize;
                 self.rolling.live = c.overlay_live_seconds.max(1) as usize;
                 self.cfg = *c;
+                // One without admin rights never gets them.
+                if self.helper.is_some() && self.cfg.overlay_admin && !self.admin {
+                    self.start_helper(true);
+                }
                 self.draw();
             }
+            Tell::Stopped => {
+                if let Some(t) = &mut self.trial {
+                    t.stopped();
+                }
+            }
             Tell::Recording(what) => {
+                if let Some(d) = self.trial.as_mut().and_then(|t| t.records(&what)) {
+                    self.go_on(d);
+                }
                 if what != self.recording {
                     self.recording = what;
                     self.start_over();
@@ -174,13 +258,24 @@ impl State {
                 self.stats = None;
             }
             Tell::Stats(r) => self.stats = Some(r),
-            Tell::Line(l) => {
+            Tell::Line(n, _) | Tell::Helper(n, _) if n != self.number => {}
+            Tell::Line(_, l) => {
                 if self.reader.line(&l) {
                     self.second();
                 }
             }
-            Tell::Helper(why) => {
+            Tell::Helper(_, why) => {
                 self.helper = None;
+                if self.trial.is_some() {
+                    self.end_test(Some("The measuring stopped.".into()));
+                } else if self.armed.take().is_some() {
+                    let why = match &why {
+                        Some(w) if w.contains("refused") => no_permission(),
+                        Some(w) => w,
+                        None => "The measuring stopped.",
+                    };
+                    Status::Failed(why.into()).save();
+                }
                 self.problem = Some(why.unwrap_or("The measuring stopped. Switch the overlay off and on to start it again.".into()));
                 self.notice = Some(Instant::now());
                 self.draw();
@@ -196,8 +291,135 @@ impl State {
         self.rolling.clear();
     }
 
+    /// Stutters are looked for although the overlay is hidden.
+    fn watching(&self) -> bool {
+        self.cfg.stutter_warning && self.cfg.stutter_hidden && self.helper.is_some()
+    }
+
+    /// Everything that can go wrong goes wrong now, and not in the game: Windows asks for admin rights, which the test needs
+    /// even if the overlay does without.
+    fn arm(&mut self, key: String) {
+        if self.trial.is_some() {
+            self.end_test(None);
+        }
+        (self.report, self.message, self.presented) = (None, None, 0);
+        if key.is_empty() {
+            return Status::Failed("All keys for the test are used by other programs.".into()).save();
+        }
+        self.test_key = key;
+        self.armed = Some(Instant::now());
+        if self.helper.is_none() || !self.admin || self.reader.no_frames.is_some() {
+            self.start_helper(true);
+        } else if self.seconds >= READY {
+            Status::Ready(self.test_key.clone()).save();
+        }
+        self.draw();
+    }
+
+    fn begin_test(&mut self) {
+        // (What is missing is on the screen.)
+        let Some(f) = front().filter(|f| !f.shell && self.armed.is_some() && self.seconds >= READY && self.presented >= PLAYING) else { return };
+        self.armed = None;
+        self.message = None;
+        (self.pinned, self.game, self.last_game) = (Some(f.process), Some(f.process), Some(f.process));
+        self.rolling.clear();
+        self.before = None;
+        self.trial = Some(Trial::new(f.process, program(f.process), self.cfg.test_seconds, Instant::now()));
+        Status::Running.save();
+        order(tray::TEST_OFF);
+        self.draw();
+    }
+
+    fn end_test(&mut self, why: Option<String>) {
+        self.trial = None;
+        if let Some(w) = &why {
+            Status::Failed(w.clone()).save();
+        }
+        self.message = why.map(|w| (w, Instant::now()));
+        self.settle = SETTLE;
+        order(tray::TEST_END);
+        self.draw();
+    }
+
+    fn go_on(&mut self, d: Do) {
+        match d {
+            Do::Record => order(tray::TEST_ON),
+            Do::GiveUp(why) => return self.end_test(Some(why)),
+            Do::Show(mut r) => {
+                let t = unsafe { GetLocalTime() };
+                r.when = format!("{:04}-{:02}-{:02} {:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
+                r.save();
+                self.report = Some((*r, Instant::now()));
+                Status::Done.save();
+                return self.end_test(None);
+            }
+        }
+        self.draw();
+    }
+
+    /// Looks for stutters in what has come since the last time.
+    fn stutter(&mut self) {
+        let frames = self.reader.fresh();
+        if !self.cfg.stutter_warning || self.game.is_none() || self.settle > 0 || self.testing() {
+            self.stutters = Stutters::default();
+            if self.warned.take().is_some() {
+                self.warn();
+            }
+            return;
+        }
+        let found = frames.iter().filter(|f| self.stutters.push(**f)).count() > 0;
+        if found {
+            self.warned = Some(Instant::now());
+            self.warn();
+        } else if self.warned.is_some_and(|w| w.elapsed() > WARNING) {
+            self.warned = None;
+            self.warn();
+        }
+    }
+
+    /// Shows the warning, or hides it: at the top of the screen, apart from the figures.
+    fn warn(&mut self) {
+        let place = self.warned.and_then(|_| front()).and_then(|f| rect(f.monitor));
+        let Some(r) = place else {
+            if let Some(w) = &mut self.warning {
+                w.hide();
+            }
+            return;
+        };
+        if self.warning.is_none() {
+            self.warning = Window::new().ok();
+        }
+        let image = render_from(0, &warning(&self.stutters), (r.bottom - r.top) as u32);
+        if let (Some(w), Ok(i)) = (&mut self.warning, image) {
+            let _ = w.show(&i, (r.left + (r.right - r.left - i.width) / 2, r.top + (r.bottom - r.top) / 20 - i.margin));
+        }
+    }
+
+    /// Something is to be seen, or will be once a game is in front.
+    fn shown(&self) -> bool {
+        self.on || self.testing() || self.message.is_some()
+    }
+
+    fn testing(&self) -> bool {
+        self.armed.is_some() || self.trial.is_some() || self.report.is_some()
+    }
+
     fn look(&mut self) {
-        if !self.on {
+        if self.armed.take_if(|a| a.elapsed() > ARMED).is_some() {
+            Status::Failed("The test was not started.".into()).save();
+            self.draw();
+        }
+        if self.report.take_if(|r| r.1.elapsed() > RESULTS).is_some() {
+            self.draw();
+        }
+        if !self.testing() && !std::mem::take(&mut self.test_key).is_empty() {
+            order(tray::TEST_FREE);
+        }
+        if self.shown() {
+            self.hidden = Instant::now();
+        } else if !self.watching() {
+            self.game = None;
+            self.stutter();
             if self.helper.is_some() && self.hidden.elapsed() > KEEP {
                 if let Some(stop) = self.helper.take() {
                     stop.store(true, Relaxed);
@@ -205,7 +427,7 @@ impl State {
             }
             return;
         }
-        let game = front().filter(|f| !f.shell && (f.fills || self.pinned == Some(f.process))).map(|f| f.process);
+        let game = front().filter(|f| !f.shell && (f.fills || self.pinned == Some(f.process) || self.armed.is_some())).map(|f| f.process);
         if game != self.game {
             if let Some(g) = game {
                 self.settle = self.settle.max(SETTLE_BACK);
@@ -217,17 +439,48 @@ impl State {
             }
             self.game = game;
             self.draw();
-        } else if self.notice.is_some_and(|n| n.elapsed() > NOTICE) {
+        } else if self.notice.is_some_and(|n| n.elapsed() > NOTICE) || self.message.as_ref().is_some_and(|m| m.1.elapsed() > NOTICE) {
             self.notice = None;
+            self.message = None;
             self.draw();
+        }
+        self.stutter();
+        let now = Instant::now();
+        let here = self.trial.as_ref().is_some_and(|t| self.game == Some(t.game));
+        if let Some(d) = self.trial.as_mut().and_then(|t| t.tick(now, here)) {
+            self.go_on(d);
+        } else if self.trial.as_mut().is_some_and(|t| t.changed(now)) {
+            self.draw();
+        }
+        if self.trial.is_some() && self.reader.no_frames.is_some() {
+            self.end_test(Some("The game's frames could not be measured. Start the test again from LuxReplay's window.".into()));
         }
     }
 
     fn second(&mut self) {
         let (frames, pc) = self.reader.take(self.game.unwrap_or(0));
         let stats = self.stats.take();
-        if !self.on || self.game.is_none() {
+        self.seconds += 1;
+        if self.armed.is_some() {
+            self.presented = frames.len();
+            if self.reader.no_frames.is_some() {
+                self.armed = None;
+                Status::Failed(no_permission().into()).save();
+            } else if self.seconds == READY {
+                Status::Ready(self.test_key.clone()).save();
+            }
+            return self.draw();
+        }
+        if (!self.shown() && !self.watching()) || self.game.is_none() {
             return; // other windows say nothing about the game
+        }
+        if let Some(t) = &mut self.trial {
+            if self.game == Some(t.game) {
+                if let Some(d) = t.second(frames, pc, stats, Instant::now()) {
+                    self.go_on(d);
+                }
+            }
+            return;
         }
         if self.settle > 0 {
             self.settle -= 1;
@@ -237,25 +490,35 @@ impl State {
         self.draw();
     }
 
-    fn start_helper(&mut self) {
+    /// In place of the one before.
+    fn start_helper(&mut self, admin: bool) {
+        let last = self.helper.take();
         self.reader = Reader::default();
+        self.number += 1;
+        (self.admin, self.seconds) = (admin, 0);
         self.problem = None;
         let stop = Arc::new(AtomicBool::new(false));
         self.helper = Some(stop.clone());
-        let (tx, admin) = (self.tx.clone(), self.cfg.overlay_admin);
+        let (tx, number) = (self.tx.clone(), self.number);
         std::thread::spawn(move || {
-            if let Err(e) = help(&tx, admin, &stop) {
-                let _ = tx.send(Tell::Helper(Some(e)));
+            if let Some(last) = last {
+                last.store(true, Relaxed);
+                // When it ends, it ends the trace, which has the same name for all of them.
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            if let Err(e) = help(&tx, number, admin && !pretend("no-admin"), &stop) {
+                let _ = tx.send(Tell::Helper(number, Some(e)));
             }
         });
     }
 
     fn draw(&mut self) {
-        let place = if !self.on {
+        // Nothing is drawn while a test measures: what it costs would be in the result.
+        let place = if !self.shown() || self.trial.as_ref().is_some_and(Trial::measuring) {
             None
         } else if self.game.is_some() {
             front().map(|f| f.monitor)
-        } else if self.notice.is_some() {
+        } else if self.notice.is_some() || self.message.is_some() {
             Some(unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY) })
         } else {
             None
@@ -269,9 +532,15 @@ impl State {
         if self.window.is_none() {
             self.window = Window::new().ok();
         }
+        let testing = self.testing();
         let image = render(&self.rows(), (r.bottom - r.top) as u32);
         let (Some(window), Ok(image)) = (&mut self.window, image) else { return };
         let edge = (r.bottom - r.top) / 54 - image.margin;
+        if testing {
+            let y = if self.report.is_none() { r.top + edge } else { r.top + (r.bottom - r.top - image.height) / 2 };
+            let _ = window.show(&image, (r.left + (r.right - r.left - image.width) / 2, y));
+            return;
+        }
         let x = if matches!(self.cfg.overlay_corner, Corner::TopLeft | Corner::BottomLeft) { r.left + edge } else { r.right - edge - image.width };
         let y = if matches!(self.cfg.overlay_corner, Corner::TopLeft | Corner::TopRight) { r.top + edge } else { r.bottom - edge - image.height };
         let _ = window.show(&image, (x, y));
@@ -279,6 +548,29 @@ impl State {
 
     fn rows(&self) -> Vec<Row> {
         let small = |t: &str, c: Color| Row::Text(vec![span(t, Size::Small, c)], Vec::new());
+        let key = &self.test_key;
+        if self.armed.is_some() {
+            let mut rows = vec![Row::Text(vec![span("Test My Game", Size::Normal, WHITE)], Vec::new())];
+            if self.seconds < READY {
+                rows.push(small("One moment...", DIM));
+            } else if self.presented < PLAYING {
+                rows.push(Row::Text(vec![span("Open your game first", Size::Normal, ORANGE)], Vec::new()));
+                rows.push(small(&format!("Then press {key} to start the test."), WHITE));
+            } else {
+                rows.push(Row::Text(vec![span(format!("Press {key} to start"), Size::Big, GREEN)], Vec::new()));
+                rows.push(small("First go where you can move around, like a firing range.", WHITE));
+            }
+            return rows;
+        }
+        if let Some(t) = &self.trial {
+            return t.rows(Instant::now(), key);
+        }
+        if let Some((r, _)) = &self.report {
+            return r.rows(key);
+        }
+        if let Some((m, _)) = &self.message {
+            return wrapped(m).iter().map(|l| small(l, WHITE)).collect();
+        }
         if let Some(p) = &self.problem {
             return wrapped(p).iter().map(|l| small(l, ORANGE)).collect();
         }
@@ -295,7 +587,7 @@ impl State {
     fn notes(&self) -> Vec<(String, Color)> {
         let mut n = Vec::new();
         if let Some(why) = &self.reader.no_frames {
-            let text = if why == "access denied" { "Frame rates need admin rights: see Settings > Overlay." } else { why };
+            let text = if why == "access denied" { if self.admin { no_permission() } else { "Frame rates need admin rights: see Settings > Overlay." } } else { why };
             n.extend(wrapped(text).into_iter().map(|l| (l, ORANGE)));
         }
         if let Some(why) = &self.reader.no_sensors {
@@ -306,6 +598,18 @@ impl State {
         n.push((text, DIM));
         n
     }
+}
+
+fn order(what: usize) {
+    if let Some(t) = tray::running() {
+        tray::order(t, what);
+    }
+}
+
+fn warning(s: &Stutters) -> Vec<Row> {
+    let (n, longest) = s.recent();
+    let text = if n < 3 { format!("{longest:.0} ms frame, usually {:.0} ms", s.usual) } else { format!("{n} in 5 s, up to {longest:.0} ms") };
+    vec![Row::Text(vec![span("Micro stutter", Size::Normal, ORANGE)], vec![span(text, Size::Small, WHITE)])]
 }
 
 /// Lines of about the width of the panel.
@@ -393,7 +697,7 @@ fn rows(s: &Summary, before: Option<Game>, recording: &[String], cfg: &Config, n
 // ---- the helper -------------------------------------------------------------------------------------------
 
 /// Starts it, and passes on what it says until it ends or nobody listens any more.
-fn help(tx: &Sender<Tell>, admin: bool, stop: &AtomicBool) -> std::result::Result<(), String> {
+fn help(tx: &Sender<Tell>, number: u32, admin: bool, stop: &AtomicBool) -> std::result::Result<(), String> {
     if !tools::ready() {
         return Err("The overlay's measuring tools aren't downloaded yet: see Settings > Overlay.".into());
     }
@@ -421,12 +725,12 @@ fn help(tx: &Sender<Tell>, admin: bool, stop: &AtomicBool) -> std::result::Resul
     let mut lines = BufReader::new(pipe);
     let mut line = Vec::new();
     while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-        if stop.load(Relaxed) || tx.send(Tell::Line(String::from_utf8_lossy(&line).trim_end().into())).is_err() {
+        if stop.load(Relaxed) || tx.send(Tell::Line(number, String::from_utf8_lossy(&line).trim_end().into())).is_err() {
             return Ok(()); // closing the pipe ends the helper
         }
         line.clear();
     }
-    let _ = tx.send(Tell::Helper(None));
+    let _ = tx.send(Tell::Helper(number, None));
     Ok(())
 }
 
@@ -439,6 +743,26 @@ struct Front {
     fills: bool,
     /// The desktop or the taskbar, or LuxReplay.
     shell: bool,
+}
+
+/// Why there are no frame rates although admin rights were asked for.
+fn no_permission() -> &'static str {
+    if crate::hardware::asks_for_permission() {
+        "Windows needs your permission to measure the game. Try again and choose Yes."
+    } else {
+        "LuxReplay may not measure the game, and Windows can't ask you because User Account Control (UAC) is turned off on this PC. Exit LuxReplay, right-click it and choose Run as administrator. Or turn UAC on and restart the PC."
+    }
+}
+
+/// The file name of a process.
+fn program(process: u32) -> String {
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) else { return String::new() };
+        let (mut path, mut n) = ([0u16; 1024], 1024);
+        let done = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut n);
+        let _ = CloseHandle(p);
+        done.map_or(String::new(), |_| monitors::text(&path).rsplit('\\').next().unwrap_or_default().into())
+    }
 }
 
 fn rect(m: HMONITOR) -> Option<RECT> {
@@ -565,8 +889,24 @@ mod tests {
         let (s, recording) = example();
         let note = [("Average of 5 s, lows of 30 s".to_string(), DIM)];
         let before = Some(Game { fps: 152.0, average: 152.0, low: Some(110.0), low01: None });
-        for (name, rows) in [("full", rows(&s, before, &recording, &Config::default(), &note)), ("empty", rows(&Summary::default(), None, &[], &Config::default(), &note))] {
-            let i = render(&rows, 1080).unwrap();
+        let half = |fps, stutters| trial::Figures { fps, low: Some(fps * 0.7), low01: Some(fps * 0.5), stutters, longest_ms: 31.0, gpu_percent: Some(97.0), encoder_percent: Some(stutters as f64), cpu_percent: Some(30.0), lost_percent: Some(0.0) };
+        let report = Report { game: "game.exe".into(), when: String::new(), seconds: 30, recording: vec![], without: half(152.0, 1), with: half(141.0, 4) };
+        let mut trial = Trial::new(1, String::new(), 30, Instant::now());
+        trial.stopped();
+        trial.second(vec![10.0; 100], Pc::default(), None, Instant::now());
+        trial.tick(Instant::now(), true);
+        let mut stutters = Stutters::default();
+        std::iter::repeat_n(7.0, 60).chain([41.0]).for_each(|f| {
+            stutters.push(f);
+        });
+        for (name, rows) in [
+            ("full", rows(&s, before, &recording, &Config::default(), &note)),
+            ("empty", rows(&Summary::default(), None, &[], &Config::default(), &note)),
+            ("report", report.rows("F7")),
+            ("countdown", trial.rows(Instant::now(), "F7")),
+            ("warning", warning(&stutters)),
+        ] {
+            let i = render_from(if name == "warning" { 0 } else { 24 }, &rows, 1080).unwrap();
             // On a grey background, as a bitmap file with 32 bits per pixel.
             let pixels = i.pixels.iter().flat_map(|p| {
                 let under = (255 - (p >> 24)) * 110 / 255;
@@ -591,11 +931,11 @@ mod tests {
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
-        let thread = std::thread::spawn(move || help(&tx, false, &s));
+        let thread = std::thread::spawn(move || help(&tx, 1, false, &s));
         let (mut reader, mut seconds) = (Reader::default(), 0);
         while seconds < 3 {
             match rx.recv_timeout(Duration::from_secs(15)).expect("it says something") {
-                Tell::Line(l) => {
+                Tell::Line(_, l) => {
                     if reader.line(&l) {
                         seconds += 1;
                         let (_, pc) = reader.take(0);
@@ -603,7 +943,7 @@ mod tests {
                         assert!(pc.ram.is_some() && pc.cpu.is_some() && pc.own_mb.is_some());
                     }
                 }
-                Tell::Helper(e) => panic!("{e:?}"),
+                Tell::Helper(_, e) => panic!("{e:?}"),
                 _ => {}
             }
         }

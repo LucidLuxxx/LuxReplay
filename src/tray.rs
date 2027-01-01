@@ -3,7 +3,7 @@
 //! The window with the settings is a process of its own, so that nothing of it stays in memory once it is closed. It
 //! talks to this one with window messages, and reads the state from the title of the (invisible) window here.
 
-use crate::config::Config;
+use crate::config::{Config, Hotkey};
 use crate::engine::{self, Event, Task};
 use crate::overlay::{Overlay, Tell};
 use crate::runtime;
@@ -33,18 +33,44 @@ pub const WINDOW: usize = 4;
 pub const FOLDER: usize = 5;
 pub const EXIT: usize = 6;
 pub const OVERLAY: usize = 7;
+/// Test My Game, or not after all.
+pub const TEST: usize = 8;
+pub const CANCEL_TEST: usize = 9;
+/// What the key of the test does.
+pub const TEST_KEY: usize = 14;
+/// From the test itself: it needs the recorder off, then on, and then no longer.
+pub const TEST_OFF: usize = 10;
+pub const TEST_ON: usize = 11;
+pub const TEST_END: usize = 12;
+/// The key of the test isn't needed any more.
+pub const TEST_FREE: usize = 13;
 
 const HOTKEY: i32 = 1;
 const OVERLAY_HOTKEY: i32 = 2;
 const PAUSE_HOTKEY: i32 = 3;
+const TEST_HOTKEY: i32 = 4;
 
 struct App {
     cfg: Config,
     tasks: Sender<Task>,
     overlay: Overlay,
+    /// By the user.
     paused: bool,
+    /// Test My Game decides whether something is recorded, whatever the user has chosen.
+    test: Option<bool>,
     text: String,
     taskbar_created: u32,
+}
+
+impl App {
+    fn off(&self) -> bool {
+        self.test.map_or(self.paused, |on| !on)
+    }
+
+    fn stop(&self) {
+        let _ = self.tasks.send(Task::Stop);
+        self.overlay.tell(Tell::Recording(Vec::new()));
+    }
 }
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
@@ -57,6 +83,15 @@ pub fn running() -> Option<HWND> {
 pub fn order(to: HWND, what: usize) {
     unsafe {
         let _ = PostMessageW(Some(to), WM_ORDER, WPARAM(what), LPARAM(0));
+    }
+}
+
+/// Lets the program of this window put something in front, which Windows allows only the one that is in use.
+pub fn let_forward(of: HWND) {
+    unsafe {
+        let mut process = 0;
+        GetWindowThreadProcessId(of, Some(&mut process));
+        let _ = AllowSetForegroundWindow(process);
     }
 }
 
@@ -84,7 +119,7 @@ pub fn run() {
         let cfg = Config::load();
         let first = !cfg.start_minimized || !runtime::ready();
         let overlay = Overlay::new(&cfg);
-        APP.set(Some(App { cfg, tasks, overlay, paused: false, text: "Starting".into(), taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")) }));
+        APP.set(Some(App { cfg, tasks, overlay, paused: false, test: None, text: "Starting".into(), taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")) }));
         icon(hwnd, NIM_ADD, "LuxReplay", None);
         register(hwnd);
         begin(hwnd);
@@ -119,8 +154,8 @@ fn begin(hwnd: HWND) {
     let text = with(|a| {
         if !runtime::ready() {
             "OBS has to be downloaded first"
-        } else if a.paused {
-            "Paused"
+        } else if a.off() {
+            if a.test.is_some() { "Paused for the test" } else { "Paused" }
         } else {
             let _ = a.tasks.send(Task::Start);
             "Starting"
@@ -141,22 +176,69 @@ fn register(hwnd: HWND) {
     }
 }
 
+/// Takes the first key that no other program has, from F8 on, and says which.
+fn take_test_key(hwnd: HWND) -> String {
+    free_test_key(hwnd);
+    let keys = (0x77..=0x7A).chain(0x71..=0x76).map(|key| Hotkey { key, ..Default::default() });
+    keys.into_iter().find(|k| unsafe { RegisterHotKey(Some(hwnd), TEST_HOTKEY, k.modifiers(), k.key) }.is_ok()).map_or(String::new(), |k| k.label())
+}
+
+fn free_test_key(hwnd: HWND) {
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), TEST_HOTKEY);
+    }
+}
+
 fn do_order(hwnd: HWND, what: usize) {
     match what {
         SAVE => {
             with(|a| a.tasks.send(Task::Save));
         }
         PAUSE => {
-            let paused = with(|a| {
-                a.paused = !a.paused;
-                if a.paused {
-                    let _ = a.tasks.send(Task::Stop);
-                    a.overlay.tell(Tell::Recording(Vec::new()));
+            with(|a| {
+                a.paused = !a.off();
+                // (A test can't go on then. It hears of it first, and what it says about its end comes too late.)
+                if a.test.take().is_some() {
+                    a.overlay.tell(Tell::CancelTest);
                 }
-                a.paused
+                if a.paused {
+                    a.stop();
+                }
             });
-            if paused == Some(true) { set_text(hwnd, "Paused") } else { begin(hwnd) }
+            begin(hwnd);
         }
+        TEST => {
+            let key = take_test_key(hwnd);
+            with(|a| a.overlay.tell(Tell::Test(key)));
+        }
+        TEST_KEY => {
+            with(|a| a.overlay.tell(Tell::TestKey));
+        }
+        TEST_FREE => free_test_key(hwnd),
+        CANCEL_TEST => {
+            with(|a| a.overlay.tell(Tell::CancelTest));
+        }
+        TEST_OFF => {
+            with(|a| {
+                a.test = Some(false);
+                a.stop();
+            });
+            begin(hwnd);
+        }
+        TEST_ON => {
+            with(|a| a.test = Some(true));
+            begin(hwnd);
+        }
+        TEST_END => match with(|a| (a.test.take(), a.paused)) {
+            // It records already, as it should.
+            None | Some((None, _) | (Some(true), false)) => {}
+            Some((Some(on), paused)) => {
+                if on && paused {
+                    with(|a| a.stop());
+                }
+                begin(hwnd);
+            }
+        },
         RELOAD => {
             let new = Config::load();
             let Some(restart) = with(|a| {
@@ -190,7 +272,7 @@ fn do_order(hwnd: HWND, what: usize) {
     }
 }
 
-fn open_window() {
+pub fn open_window() {
     if let Some(w) = crate::window::find() {
         unsafe {
             let _ = ShowWindow(w, SW_RESTORE);
@@ -251,7 +333,7 @@ fn menu(hwnd: HWND) {
 fn heard(hwnd: HWND, e: Event) {
     match e {
         Event::Recording { text, details } => {
-            if with(|a| a.paused) != Some(true) {
+            if with(|a| a.off()) != Some(true) {
                 set_text(hwnd, &text);
                 with(|a| a.overlay.tell(Tell::Recording(details)));
             }
@@ -259,8 +341,11 @@ fn heard(hwnd: HWND, e: Event) {
         Event::Stats(r) => {
             with(|a| a.overlay.tell(Tell::Stats(r)));
         }
+        Event::Stopped => {
+            with(|a| a.overlay.tell(Tell::Stopped));
+        }
         Event::State { text, problem } => {
-            if with(|a| a.paused) == Some(true) {
+            if with(|a| a.off()) == Some(true) {
                 return; // it was still starting when it was paused
             }
             with(|a| a.overlay.tell(Tell::Recording(Vec::new())));
@@ -286,6 +371,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_HOTKEY => match wp.0 as i32 {
             OVERLAY_HOTKEY => do_order(hwnd, OVERLAY),
+            TEST_HOTKEY => do_order(hwnd, TEST_KEY),
             PAUSE_HOTKEY => {
                 do_order(hwnd, PAUSE);
                 // Nothing else tells in a game that it worked: one sound for pausing, another one for going on.

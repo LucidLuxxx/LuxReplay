@@ -86,6 +86,8 @@ pub enum Event {
     /// It records now: in a few words, and the encoder with its settings line by line.
     Recording { text: String, details: Vec<String> },
     Stats(Recording),
+    /// After `Task::Stop`, once nothing is being recorded any more.
+    Stopped,
     Saved(Result<PathBuf, String>),
 }
 
@@ -191,6 +193,7 @@ pub fn start(tell: impl Fn(Event) + Send + 'static) -> (Sender<Task>, std::threa
                 Task::Stop => {
                     next = None;
                     drop(recorder.take());
+                    tell(Event::Stopped);
                 }
                 Task::Exit => return,
                 Task::Save => {

@@ -37,6 +37,8 @@ pub struct Form {
 pub enum Tell {
     Found(Found),
     Form(String, Form),
+    /// Nothing is known about this encoder, and why.
+    NoForm(String, String),
     Failed(String),
 }
 
@@ -67,7 +69,7 @@ impl Options {
             while let Ok((encoder, values)) = todo.recv() {
                 tell(match form(&obs, &encoder, values) {
                     Ok(f) => Tell::Form(encoder, f),
-                    Err(e) => Tell::Failed(e),
+                    Err(e) => Tell::NoForm(encoder, e),
                 });
             }
         });

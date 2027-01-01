@@ -12,6 +12,8 @@ when you press a hotkey. An overlay shows what the recording costs your game.
 
 ## Use
 
+The [user manual](docs/LuxReplay-Manual.pdf) explains everything step by step, with pictures.
+
 | | Default |
 |---|---|
 | Save the replay | Ctrl+Shift+F10 |
@@ -46,6 +48,35 @@ Settings > Overlay.
 - The overlay isn't in your replays (Windows 10 2004 or later), and nothing is loaded into the game.
 - In a game that runs in a window, switch the overlay on while that window is in front.
 
+### Micro stutters
+
+A warning appears at the top of the screen when a frame takes at least 1.8 times as long as usual and 6 ms longer. It goes
+away after 2.5 seconds unless there are more. Windows passes on frame times with a delay of up to about a second. With
+"Also while the overlay is hidden" the measuring goes on until you exit LuxReplay, from the first time you show the overlay.
+
+### Test My Game
+
+Under Settings > Overlay. Click Start, allow LuxReplay to measure if Windows asks, and go to your game: a message there says
+which key starts the test (F8, or the next one that is free). You don't need to open the overlay. LuxReplay pauses the
+recording, counts down 5 seconds and measures; then it starts the recording and does the same again. Nothing is shown while it
+measures. The result appears in the game and in LuxReplay's window.
+
+Do the same in both halves. Runs vary by a few percent. A frame rate limit or V-Sync hides what recording costs, so turn it off
+for the test. The test empties the current replay.
+
+## Presets
+
+Under Settings > Presets. A preset is a small JSON file ending in `.lrp` with the recording settings: encoder, quality,
+resolution, frame rate, format and replay length. It doesn't hold hotkeys, folders, devices, or whether the microphone is
+recorded. They are kept in `%APPDATA%\LuxReplay\presets`. In imported files, unknown settings and free text for encoders are
+left out, and every value is checked against what OBS says the encoder takes.
+
+**Ask AI** writes `Documents\LuxReplay AI\LuxReplay for AI.txt` and opens the AI you choose in your browser. A small window and
+the folder with the file stay on top and lead you through it: drag the file into the chat, click Copy on the
+presets in the answer, use one. While that window waits for them, LuxReplay looks for presets in what you copy and in new files in
+your Downloads folder. It sends nothing. Every AI gives different presets, so their
+names say which one made them.
+
 ## Build
 
 Rust with the MSVC toolchain on 64-bit Windows:
@@ -59,7 +90,7 @@ For the installer, open `installer/LuxReplay.iss` in Inno Setup 7 and compile it
 The overlay's helper (`sensors/Sensors.cs`) is compiled along with it by the C# compiler that is part of Windows.
 
 `cargo test` runs the unit tests. The live tests record your screen: put the test program and `LuxReplay.exe` into a folder
-where LuxReplay has downloaded OBS, then run the test program there with `--ignored --nocapture live_tests`.
+where LuxReplay has downloaded OBS, then run the test program there with `--ignored --nocapture --test-threads=1 live_tests`.
 
 ## License
 

@@ -32,6 +32,8 @@ pub fn span(text: impl Into<String>, size: Size, color: Color) -> Span {
 pub enum Row {
     /// What stands on the left, and on the right.
     Text(Vec<Span>, Vec<Span>),
+    /// A line of a table: what it is about, and three columns on the right.
+    Cells([Span; 4]),
     /// A thin line between two groups.
     Line,
 }
@@ -78,6 +80,12 @@ struct Placed<'a> {
 
 /// `screen_height` decides how large everything is.
 pub fn render(rows: &[Row], screen_height: u32) -> Result<Image> {
+    // (Never narrower than this, so that the panel doesn't change its size with every figure.)
+    render_from(24, rows, screen_height)
+}
+
+/// `least`: the least width, in small letters.
+pub fn render_from(least: i32, rows: &[Row], screen_height: u32) -> Result<Image> {
     let h = screen_height as i32;
     let px = |s: Size| match s {
         Size::Big => (h / 34).max(20),
@@ -108,8 +116,14 @@ pub fn render(rows: &[Row], screen_height: u32) -> Result<Image> {
         };
         let width_of = |spans: &[Span]| spans.iter().map(|s| measure(s).cx).sum::<i32>();
 
-        // (Never narrower than this, so that the panel doesn't change its size with every figure.)
-        let mut inner = px(Size::Small) * 24 * FINE;
+        let mut inner = px(Size::Small) * least * FINE;
+        // Of a table: the widest name, and the widest cell with the room before it.
+        let cells = || rows.iter().filter_map(|r| if let Row::Cells(c) = r { Some(c) } else { None });
+        let name = cells().map(|c| measure(&c[0]).cx).max().unwrap_or(0);
+        let column = cells().flat_map(|c| &c[1..]).map(|s| measure(s).cx).max().unwrap_or(0) + px(Size::Normal) * FINE;
+        if name > 0 {
+            inner = inner.max(name + 3 * column);
+        }
         for r in rows {
             if let Row::Text(left, right) = r {
                 let between = if left.is_empty() || right.is_empty() { 0 } else { px(Size::Normal) * FINE };
@@ -127,6 +141,16 @@ pub fn render(rows: &[Row], screen_height: u32) -> Result<Image> {
                     y += gap * FINE;
                     lines.push(y / FINE);
                     y += (1 + gap) * FINE;
+                }
+                Row::Cells(c) => {
+                    let ascent = c.iter().map(|s| font(s.size).1).max().unwrap_or(0);
+                    let start = (margin + space.0) * FINE;
+                    for (i, span) in c.iter().enumerate() {
+                        let size = measure(span);
+                        let x = if i == 0 { start } else { start + inner - (3 - i as i32) * column - size.cx };
+                        placed.push(Placed { span, x, y: y + ascent - font(span.size).1, size });
+                    }
+                    y += c.iter().map(|s| font(s.size).2).max().unwrap_or(0);
                 }
                 Row::Text(left, right) => {
                     let all = || left.iter().chain(right);

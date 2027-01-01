@@ -52,6 +52,8 @@ RestartApplications=no
 OutputDir=..\dist
 OutputBaseFilename={#StringChange(MyAppName, " ", "-")}-Setup-{#MyAppVersion}
 SetupIconFile=..\assets\icon.ico
+; For the presets' file type.
+ChangesAssociations=yes
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern dynamic
@@ -72,14 +74,21 @@ Type: files; Name: "{app}\FFmpeg-LICENSE.txt"
 
 [Files]
 Source: "{#Release}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\LuxReplay-Manual.pdf"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autoprograms}\{#MyAppName} Manual"; Filename: "{app}\LuxReplay-Manual.pdf"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 #ifndef Test
 [Registry]
+; A double click on a preset adds it; see src/preset.rs.
+Root: HKCU; Subkey: "Software\Classes\.lrp"; ValueType: string; ValueData: "LuxReplay.Preset"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\LuxReplay.Preset"; ValueType: string; ValueData: "LuxReplay preset"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\LuxReplay.Preset\DefaultIcon"; ValueType: string; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\LuxReplay.Preset\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 ; "Start with Windows" is switched on in LuxReplay itself. It must not stay behind.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "LuxReplay"; Flags: dontcreatekey uninsdeletevalue
 #endif

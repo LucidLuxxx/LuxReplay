@@ -1,15 +1,19 @@
 //! LuxReplay: OBS's replay buffer as a small tray app.
 #![windows_subsystem = "windows"]
 
+mod ask;
 mod autostart;
 mod config;
 mod engine;
+mod hardware;
 mod hotkey;
 mod monitors;
 mod options;
 mod overlay;
+mod preset;
 mod recorder;
 mod runtime;
+mod shell;
 mod tools;
 mod tray;
 mod window;
@@ -20,7 +24,9 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    if std::env::args().any(|a| a == window::ARG) {
+    if let Some(file) = preset::to_open() {
+        preset::open(&file);
+    } else if std::env::args().any(|a| a == window::ARG) {
         window::run();
     } else if std::env::args().any(|a| a == engine::ARG) {
         engine::run();
