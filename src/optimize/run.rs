@@ -159,6 +159,10 @@ fn compare_buffers(real: &mut Real, config: &Config) -> Result<(), Stop> {
             "{buffers:2} buffers, {fps:3} fps clip: game {:.1} fps, repeated {:.1}/s, lost {:.1}/s, {:.2} ms per frame, failed: {:?}",
             m.game_fps, m.repeated * fps as f64, m.lost * fps as f64, m.encode_ms.unwrap_or(0.0), m.failed
         );
+        let text = real.stretches.iter().rev().find(|s| s.segment.title.contains("capture buffers")).map(|s| s.text()).unwrap_or_default();
+        for line in text.lines().filter(|l| ["Frames from Windows", "Picture delay", "Card 3D"].iter().any(|w| l.starts_with(w))) {
+            eprintln!("      {line}");
+        }
         Ok(())
     };
     for buffers in [3, 6, 3, 6] {
