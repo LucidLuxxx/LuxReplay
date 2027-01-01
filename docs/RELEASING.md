@@ -1,0 +1,17 @@
+# Publishing a release
+
+1. **Bump the version** in `Cargo.toml` and add an entry to `CHANGELOG.md`.
+2. **Test:** `cargo test`, and the live tests (see the README).
+3. **Build:** `cargo build --release`, then make both downloads:
+   - `LuxReplay-Setup-x.y.z.exe`: open `installer\LuxReplay.iss` in [Inno Setup](https://jrsoftware.org/isdl.php) 7 and
+     choose *Build > Compile*. It lands in `dist` and takes its version from the exe.
+   - `LuxReplay-Portable-x.y.z.zip`: `LuxReplay.exe` and `LICENSE`.
+4. **Try both,** best on a PC that has never had LuxReplay: download OBS, save a replay, show the overlay, uninstall.
+5. **Tag and push:** `git tag vx.y.z`, then `git push origin main vx.y.z`.
+6. **Create the release** on GitHub from the tag, with both files, the entry of the changelog and their SHA-256
+   (`Get-FileHash <file>`).
+
+Keep `AppId` in `installer\LuxReplay.iss` the same in every release: it is how Windows knows that a new installer is an
+upgrade of the old one.
+
+Windows SmartScreen may warn because the files aren't signed: *More info*, then *Run anyway*.

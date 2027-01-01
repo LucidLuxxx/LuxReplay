@@ -1,0 +1,4 @@
+# Link the C runtime into LuxReplay.exe so it runs on a clean Windows install without the
+# "Microsoft Visual C++ Redistributable" being installed.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
