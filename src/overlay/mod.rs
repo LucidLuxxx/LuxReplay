@@ -236,7 +236,8 @@ impl State {
                     self.pinned = front().filter(|f| !f.shell).map(|f| f.process);
                     self.notice = Some(Instant::now());
                     self.settle = SETTLE_BACK;
-                    if self.helper.is_none() {
+                    // (One that can't measure never will: switching the overlay off and on is a new try.)
+                    if self.helper.is_none() || (self.admin && self.reader.no_frames.is_some()) {
                         self.start_helper(self.cfg.overlay_admin);
                     }
                 }
@@ -284,11 +285,11 @@ impl State {
                     self.end_test(Some("The measuring stopped.".into()));
                 } else if self.armed.take().is_some() {
                     let why = match &why {
-                        Some(w) if w.contains("refused") => no_permission(),
-                        Some(w) => w,
-                        None => "The measuring stopped.",
+                        Some(w) if w.contains("refused") => no_permission().into(),
+                        Some(w) => w.clone(),
+                        None => format!("The measuring stopped. {GAME_LAST}"),
                     };
-                    Status::Failed(why.into()).save();
+                    Status::Failed(why).save();
                 }
                 self.problem = Some(why.unwrap_or("The measuring stopped. Switch the overlay off and on to start it again.".into()));
                 self.notice = Some(Instant::now());
@@ -494,9 +495,9 @@ impl State {
             if let Some(g) = self.game.filter(|_| frames.len() >= PLAYING) {
                 self.played = Some((g, Instant::now()));
             }
-            if self.reader.no_frames.is_some() {
+            if let Some(why) = &self.reader.no_frames {
                 self.armed = None;
-                Status::Failed(no_permission().into()).save();
+                Status::Failed(blocked(why, crate::hardware::asks_for_permission())).save();
             } else if self.seconds == READY {
                 Status::Ready(self.test_key.clone()).save();
             }
@@ -608,7 +609,7 @@ impl State {
     fn notes(&self) -> Vec<(String, Color)> {
         let mut n = Vec::new();
         if let Some(why) = &self.reader.no_frames {
-            let text = if why == "access denied" { if self.admin { no_permission() } else { "Frame rates need admin rights: see Settings > Overlay." } } else { why };
+            let text = if why == "access denied" { if self.admin { "The frame rate is blocked. Close the game, switch the overlay off and on, and open the game again." } else { "Frame rates need admin rights: see Settings > Overlay." } } else { why };
             n.extend(wrapped(text).into_iter().map(|l| (l, ORANGE)));
         }
         if let Some(why) = &self.reader.no_sensors {
@@ -766,7 +767,20 @@ struct Front {
     shell: bool,
 }
 
-/// Why there are no frame rates although admin rights were asked for.
+/// Anti-cheat programs can keep others from measuring if the game was there first.
+const GAME_LAST: &str = "If your game is open, close it. Then click Try again, and open the game when LuxReplay says Ready. Some games block measuring that starts after them.";
+
+/// Why there are no frames although the helper has started, and so wasn't refused admin rights. `asks`: Windows asks for them.
+fn blocked(why: &str, asks: bool) -> String {
+    match why {
+        "access denied" if !asks => no_permission().into(),
+        "access denied" => format!("The measuring was blocked, although Windows allowed it. {GAME_LAST}"),
+        // (Warnings may come before it.)
+        _ => format!("The game can't be measured: {} {GAME_LAST}", why.find("error:").map_or(why, |i| &why[i..]).trim()),
+    }
+}
+
+/// Admin rights were refused.
 fn no_permission() -> &'static str {
     if crate::hardware::asks_for_permission() {
         "Windows needs your permission to measure the game. Try again and choose Yes."
@@ -930,6 +944,14 @@ mod tests {
             assert_eq!(text.contains("No game found"), missed);
         }
         assert!(!words(&invitation("F8", false, false, false)).contains("F8"));
+    }
+
+    #[test]
+    fn a_blocked_test_says_what_helps() {
+        let text = blocked("access denied", true);
+        assert!(text.contains("close it") && !text.contains("choose Yes"), "{text}");
+        let text = blocked("warning: something else. error: failed to start trace session: 1450", true);
+        assert!(text.contains("1450") && !text.contains("something else") && text.contains("close it"), "{text}");
     }
 
     /// Writes pictures of the panel to look at, as target/overlay-*.bmp.

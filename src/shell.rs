@@ -122,7 +122,7 @@ fn explorer(folder: &str) -> Option<HWND> {
     }
 }
 
-/// Puts a text into the clipboard. (egui is built without one that other programs see.)
+/// Puts a text into the clipboard.
 pub fn copy(text: &str) -> Result<(), String> {
     let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let done = || unsafe {
@@ -134,7 +134,16 @@ pub fn copy(text: &str) -> Result<(), String> {
         std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
         let _ = GlobalUnlock(h);
         // (A window has to own it, or it can't be set.)
-        OpenClipboard(Some(GetActiveWindow()))?;
+        // Another program may be at it for a moment.
+        let mut open = OpenClipboard(Some(GetActiveWindow()));
+        for _ in 0..10 {
+            if open.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            open = OpenClipboard(Some(GetActiveWindow()));
+        }
+        open?;
         let set = EmptyClipboard().and_then(|_| SetClipboardData(TEXT, Some(HANDLE(h.0))).map(|_| ()));
         let _ = CloseClipboard();
         set

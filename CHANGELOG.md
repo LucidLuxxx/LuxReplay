@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1.3
+
+- **Copying and pasting:** text copied in LuxReplay's windows can now be pasted into other programs, and the other way round. Before, what had been copied earlier was pasted instead.
+- **Links** in the settings open in your browser.
+- **Test My Game:** if the measuring is blocked although you chose Yes, it no longer asks for permission again. It says what helps: close the game, start the test, then open the game. Switching the overlay off and on also tries again.
+
 ## 2.1.2
 
 - **Test My Game:** the message before the test no longer switches back and forth, and its key works the whole time it is shown. It now says for any game where to start the test: in the game itself, not in a menu or lobby. If no game is found, it says so.

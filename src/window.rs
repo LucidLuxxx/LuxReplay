@@ -39,7 +39,42 @@ pub fn run() {
             .with_icon(egui::IconData { rgba: ICON.to_vec(), width: 64, height: 64 }),
         ..Default::default()
     };
-    let _ = eframe::run_native("LuxReplay", options, Box::new(|cc| Ok(Box::new(Window::new(&cc.egui_ctx)))));
+    let _ = eframe::run_native("LuxReplay", options, Box::new(|cc| {
+        cc.egui_ctx.add_plugin(Outside);
+        Ok(Box::new(Window::new(&cc.egui_ctx)))
+    }));
+}
+
+/// Copying, pasting and links, in all windows. egui would need many more packages for them; without those it only copies for
+/// itself, and links do nothing.
+struct Outside;
+
+impl egui::Plugin for Outside {
+    fn debug_name(&self) -> &'static str {
+        "outside"
+    }
+
+    fn input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        input.events.retain_mut(|e| {
+            let egui::Event::Paste(text) = e else { return true };
+            *text = shell::copied().unwrap_or_default().replace("\r\n", "\n");
+            !text.is_empty()
+        });
+    }
+
+    fn output_hook(&mut self, _: &egui::Context, output: &mut egui::FullOutput) {
+        let commands = &mut output.platform_output.commands;
+        commands.retain(|c| {
+            let _ = match c {
+                egui::OutputCommand::CopyText(text) => shell::copy(text),
+                egui::OutputCommand::OpenUrl(to) => shell::browse(&to.url),
+                _ => return true,
+            };
+            false
+        });
+        // Only with something in egui's own clipboard is there an event to paste.
+        commands.push(egui::OutputCommand::CopyText("-".into()));
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
