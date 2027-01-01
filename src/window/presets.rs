@@ -50,6 +50,13 @@ pub(super) fn usable(p: &Preset, forms: &HashMap<String, Form>) -> Preset {
     p
 }
 
+impl State {
+    /// Something else is in front of the pages.
+    pub fn busy(&self) -> bool {
+        self.choosing_ai || self.guide.is_some() || self.helper.is_some()
+    }
+}
+
 impl Window {
     /// Before each drawing, whatever page is shown.
     pub fn presets_go_on(&mut self, ctx: &egui::Context) {
@@ -232,7 +239,9 @@ impl Window {
         ui.separator();
         ui.label(RichText::new("Ask AI").strong());
         ui.label("Get presets made for your PC by an AI such as ChatGPT or Claude. LuxReplay writes a file with your hardware, your recording settings, your last game test and the question, and you upload it.");
-        if ui.button("Ask AI...").clicked() {
+        let ask = ui.button(tour::ASK);
+        tour::mark(ui, tour::ASK, ask.rect);
+        if ask.clicked() {
             s.choosing_ai = true;
         }
         ui.separator();
@@ -304,7 +313,9 @@ impl Window {
     pub fn test_button(&mut self, ui: &mut egui::Ui) {
         let why_not = tray::running().is_none().then_some("LuxReplay isn't running.");
         ui.horizontal(|ui| {
-            if ui.add_enabled(why_not.is_none(), egui::Button::new(RichText::new("Test My Game").strong())).clicked() {
+            let test = ui.add_enabled(why_not.is_none(), egui::Button::new(RichText::new(tour::TEST).strong()));
+            tour::mark(ui, tour::TEST, test.rect);
+            if test.clicked() {
                 self.presets.guide = Some(Guide::Start);
             }
             ui.weak(why_not.unwrap_or("Compares how your game runs without and with recording."));

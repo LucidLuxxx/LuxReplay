@@ -8,7 +8,8 @@
 - **Ask AI** (Settings > Presets): writes a file with your hardware, your settings, what your encoders can do and a question for an AI, and opens the AI you choose. A small window on top leads through it step by step, and the presets are found as soon as you copy or download them.
 - **Your PC** (Settings > Presets): graphics card, processor, memory, drives, monitors and Windows version.
 - **Automatic memory:** "Most memory to use" is now a quarter of your PC's memory (at most 16 GB) unless you set it yourself. A limit you had changed stays.
-- **User manual:** a PDF with pictures that explains everything step by step. The installer adds it to the Start menu.
+- **Tour:** the first time you open the window, a short tour shows what LuxReplay can do. Settings > General shows it again.
+- **User manual:** a PDF with pictures that explains every setting, how LuxReplay works, and what to do if something goes wrong. The installer adds it to the Start menu.
 - "Measure as administrator" now applies at once. Before, the frame rate could stay missing until LuxReplay was started again.
 
 ## 2.0.0

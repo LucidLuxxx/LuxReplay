@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 mod helper;
 mod presets;
+mod tour;
 
 /// Internal argument.
 pub const ARG: &str = "--window";
@@ -77,6 +78,7 @@ struct Window {
     tools_problem: Option<String>,
     /// Which one: 1 for saving, 2 for the overlay, 3 for pausing.
     choosing_hotkey: Option<u8>,
+    tour_step: usize,
 }
 
 impl Window {
@@ -118,7 +120,12 @@ impl Window {
             fetching: None,
             tools_problem: None,
             choosing_hotkey: None,
+            tour_step: 0,
         };
+        #[cfg(debug_assertions)] // and the step of the tour
+        if let Ok(n) = std::env::var("LUXREPLAY_TOUR") {
+            w.tour_step = n.parse().unwrap_or(0);
+        }
         if runtime::ready() {
             w.connect(ctx);
         }
@@ -399,6 +406,11 @@ impl Window {
         row(ui, "Sounds", "", |ui| {
             ui.checkbox(&mut self.cfg.sounds, "Play a sound when a replay was saved");
         });
+        row(ui, "Tour", "", |ui| {
+            if ui.button("Show the tour again").clicked() {
+                self.cfg.tour_seen = false;
+            }
+        });
         ui.separator();
         ui.weak(format!("LuxReplay {} with OBS {}", env!("CARGO_PKG_VERSION"), runtime::OBS_VERSION));
         ui.weak("Free software under the GNU General Public License, version 3. Recording is done by libobs, the library of OBS Studio. LuxReplay isn't made or endorsed by the OBS project.");
@@ -515,7 +527,9 @@ impl eframe::App for Window {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match recorder {
                         Some(r) => {
-                            if ui.add_enabled(recording, egui::Button::new("Save replay")).clicked() {
+                            let save = ui.add_enabled(recording, egui::Button::new("Save replay"));
+                            tour::mark(ui, "Save replay", save.rect);
+                            if save.clicked() {
                                 tray::order(r, tray::SAVE);
                             }
                             if ui.button(if state.starts_with("Paused") { "Resume" } else { "Pause" }).clicked() {
@@ -561,6 +575,7 @@ impl eframe::App for Window {
         });
         let ctx = ui.ctx().clone();
         self.dialogs(&ctx);
+        self.tour(&ctx);
         self.apply_changes(&ctx);
         // The state comes from another process, which doesn't say when it changes.
         ui.ctx().request_repaint_after(Duration::from_millis(500));
@@ -613,7 +628,7 @@ fn seconds(text: &str) -> Option<f64> {
 }
 
 fn row(ui: &mut egui::Ui, label: &str, tip: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
+    let r = ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(egui::vec2(LABEL, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(LABEL);
             let r = ui.add(egui::Label::new(label).wrap());
@@ -624,6 +639,7 @@ fn row(ui: &mut egui::Ui, label: &str, tip: &str, add: impl FnOnce(&mut egui::Ui
         });
         add(ui);
     });
+    tour::mark(ui, label, r.response.rect);
 }
 
 fn combo(ui: &mut egui::Ui, id: &str, now: &str, add: impl FnOnce(&mut egui::Ui)) {
