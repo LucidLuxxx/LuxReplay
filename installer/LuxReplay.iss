@@ -165,12 +165,24 @@ begin
 end;
 #endif
 
+// The 64-bit one. Setup is a 32-bit program, for which Windows swaps {sys} for the folder with the 32-bit files, so that
+// one says nothing about it. Sysnative is the real one.
+function HasRuntime: Boolean;
+var
+  Installed: Cardinal;
+  Dir: String;
+begin
+  Dir := ExpandConstant('{win}\Sysnative\');
+  Result := (RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed) and (Installed = 1))
+    or (FileExists(Dir + 'msvcp140.dll') and FileExists(Dir + 'vcruntime140.dll') and FileExists(Dir + 'vcruntime140_1.dll'));
+end;
+
 // OBS needs it. Most PCs have it from a game or another program.
 procedure CheckRuntime;
 var
   ErrorCode: Integer;
 begin
-  if FileExists(ExpandConstant('{sys}\msvcp140.dll')) and FileExists(ExpandConstant('{sys}\vcruntime140.dll')) and FileExists(ExpandConstant('{sys}\vcruntime140_1.dll')) then
+  if HasRuntime then
     Exit;
   if SuppressibleMsgBox('LuxReplay needs the Microsoft Visual C++ Redistributable, which this PC doesn''t have yet.' + #13#10#13#10 + 'Download it from Microsoft now? Install it before you start LuxReplay.', mbConfirmation, MB_YESNO, IDNO) = IDYES then
     ShellExec('open', 'https://aka.ms/vs/17/release/vc_redist.x64.exe', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);

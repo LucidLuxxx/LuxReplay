@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.1
+
+- **Installer:** it no longer asks for the Microsoft Visual C++ Redistributable on PCs that already have it. If you chose to install it there, its setup failed because of the newer version. LuxReplay itself hasn't changed.
+
 ## 2.1.0
 
 - **Micro stutter warning:** while the overlay runs, a short warning appears at the top of the screen when single frames take much longer than those before them. It goes away after 2.5 seconds unless there are more. Under Settings > Overlay it can be switched off, or go on while the overlay is hidden.
