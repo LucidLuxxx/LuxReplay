@@ -7,8 +7,11 @@ use crate::config::{Config, Hotkey};
 use crate::engine::{self, Event, Task};
 use crate::overlay::{Overlay, Tell};
 use crate::runtime;
+use crate::update::{self, Update};
 use std::cell::RefCell;
 use std::sync::mpsc::Sender;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
@@ -44,6 +47,11 @@ pub const TEST_ON: usize = 11;
 pub const TEST_END: usize = 12;
 /// The key of the test isn't needed any more.
 pub const TEST_FREE: usize = 13;
+/// A newer version has been downloaded.
+const UPDATE: usize = 15;
+
+/// Later than this after the start, an update waits for the next one: a new replay would begin in the middle of a game.
+const UPDATE_WITHIN: Duration = Duration::from_secs(120);
 
 const HOTKEY: i32 = 1;
 const OVERLAY_HOTKEY: i32 = 2;
@@ -60,6 +68,7 @@ struct App {
     test: Option<bool>,
     text: String,
     taskbar_created: u32,
+    started: Instant,
 }
 
 impl App {
@@ -72,6 +81,9 @@ impl App {
         self.overlay.tell(Tell::Recording(Vec::new()));
     }
 }
+
+/// Ready to be installed.
+static FOUND: Mutex<Option<Update>> = Mutex::new(None);
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
@@ -118,13 +130,25 @@ pub fn run() {
         });
         let cfg = Config::load();
         let first = !cfg.start_minimized || !runtime::ready();
+        let look = cfg.auto_update && runtime::ready();
         let overlay = Overlay::new(&cfg);
-        APP.set(Some(App { cfg, tasks, overlay, paused: false, test: None, text: "Starting".into(), taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")) }));
+        APP.set(Some(App { cfg, tasks, overlay, paused: false, test: None, text: "Starting".into(), taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")), started: Instant::now() }));
         icon(hwnd, NIM_ADD, "LuxReplay", None);
         register(hwnd);
         begin(hwnd);
         if first {
             open_window();
+        }
+        if let Some((title, text)) = update::outcome() {
+            balloon(hwnd, NIM_MODIFY, "LuxReplay", Some((&title, &text)), NIIF_INFO);
+        }
+        if look {
+            std::thread::spawn(move || {
+                if let Some(u) = update::find() {
+                    *FOUND.lock().unwrap() = Some(u);
+                    order(HWND(target as _), UPDATE);
+                }
+            });
         }
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
@@ -255,6 +279,13 @@ fn do_order(hwnd: HWND, what: usize) {
         OVERLAY => {
             with(|a| a.overlay.tell(Tell::Toggle));
         }
+        UPDATE => {
+            // Not in the way of anything the user does.
+            let now = with(|a| a.test.is_none() && !a.paused && a.started.elapsed() < UPDATE_WITHIN) == Some(true);
+            if let Some(u) = FOUND.lock().unwrap().take().filter(|_| now) {
+                let _ = u.install();
+            }
+        }
         WINDOW => open_window(),
         FOLDER => {
             if let Some(dir) = with(|a| a.cfg.save_dir.clone()) {
@@ -284,6 +315,10 @@ pub fn open_window() {
 }
 
 fn icon(hwnd: HWND, what: NOTIFY_ICON_MESSAGE, tip: &str, message: Option<(&str, &str)>) {
+    balloon(hwnd, what, tip, message, NIIF_WARNING);
+}
+
+fn balloon(hwnd: HWND, what: NOTIFY_ICON_MESSAGE, tip: &str, message: Option<(&str, &str)>, kind: NOTIFY_ICON_INFOTIP_FLAGS) {
     fn put<const N: usize>(into: &mut [u16; N], text: &str) {
         for (to, from) in into[..N - 1].iter_mut().zip(text.encode_utf16()) {
             *to = from;
@@ -296,7 +331,7 @@ fn icon(hwnd: HWND, what: NOTIFY_ICON_MESSAGE, tip: &str, message: Option<(&str,
         put(&mut d.szTip, tip);
         if let Some((title, text)) = message {
             d.uFlags |= NIF_INFO;
-            d.dwInfoFlags = NIIF_WARNING;
+            d.dwInfoFlags = kind;
             put(&mut d.szInfoTitle, title);
             put(&mut d.szInfo, text);
         }

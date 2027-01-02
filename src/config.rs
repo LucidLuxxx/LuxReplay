@@ -49,6 +49,8 @@ pub struct Config {
     pub mic_own_track: bool,
 
     pub start_minimized: bool,
+    /// See update.rs.
+    pub auto_update: bool,
     pub sounds: bool,
     /// The tour for new users was finished or skipped.
     pub tour_seen: bool,
@@ -141,6 +143,7 @@ impl Default for Config {
             mic_volume_percent: 100,
             mic_own_track: false,
             start_minimized: false,
+            auto_update: false,
             sounds: true,
             tour_seen: false,
             overlay_hotkey: Hotkey { ctrl: true, shift: true, alt: false, key: 0x76 }, // F7
@@ -264,6 +267,7 @@ impl Config {
             hotkey: d.hotkey,
             pause_hotkey: d.pause_hotkey,
             start_minimized: d.start_minimized,
+            auto_update: d.auto_update,
             sounds: d.sounds,
             tour_seen: d.tour_seen,
             overlay_hotkey: d.overlay_hotkey,
@@ -335,7 +339,7 @@ mod tests {
     fn only_what_is_recorded_starts_a_new_replay() {
         let a = Config::default();
         let other = Hotkey { key: 65, ..Default::default() };
-        assert!(Config { hotkey: other, pause_hotkey: other, overlay_live_seconds: 3, sounds: false, tour_seen: true, ..a.clone() }.records_like(&a));
+        assert!(Config { hotkey: other, pause_hotkey: other, overlay_live_seconds: 3, sounds: false, tour_seen: true, auto_update: true, ..a.clone() }.records_like(&a));
         assert!(!Config { force_sdr: true, ..a.clone() }.records_like(&a));
         assert!(!Config { replay_seconds: 90, ..a.clone() }.records_like(&a));
     }

@@ -51,24 +51,34 @@ pub fn install() -> Result<(), String> {
     std::fs::write(dir.join(COMPLETE), VERSION).map_err(|e| e.to_string())
 }
 
-/// With the curl that is part of Windows. Nothing with another checksum gets any further.
-fn fetch((url, sha256): (&str, &str), dir: &Path) -> Result<Vec<u8>, String> {
-    let part = dir.join("download.tmp");
+/// With the curl that is part of Windows.
+pub fn download(url: &str, to: &Path) -> Result<(), String> {
     let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let done = std::process::Command::new(format!("{windows}\\System32\\curl.exe"))
         .args(["--silent", "--show-error", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https", "--max-time", "300", "--output"])
-        .arg(&part)
+        .arg(to)
         .arg(url)
         .creation_flags(0x0800_0000) // no console window
         .output()
         .map_err(|e| format!("The download could not be started: {e}"))?;
-    let content = std::fs::read(&part).unwrap_or_default();
-    let _ = std::fs::remove_file(part);
     if !done.status.success() {
         return Err(format!("The download failed. {}", String::from_utf8_lossy(&done.stderr).trim()));
     }
-    let found: String = Sha256::digest(&content).iter().map(|b| format!("{b:02x}")).collect();
-    if found != sha256 {
+    Ok(())
+}
+
+pub fn sha256(content: &[u8]) -> String {
+    Sha256::digest(content).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Nothing with another checksum gets any further.
+fn fetch((url, expected): (&str, &str), dir: &Path) -> Result<Vec<u8>, String> {
+    let part = dir.join("download.tmp");
+    let done = download(url, &part);
+    let content = std::fs::read(&part).unwrap_or_default();
+    let _ = std::fs::remove_file(part);
+    done?;
+    if sha256(&content) != expected {
         return Err(format!("{url} isn't the file that was expected, so it was thrown away."));
     }
     Ok(content)

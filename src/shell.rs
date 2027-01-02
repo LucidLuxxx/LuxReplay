@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, RECT};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData};
@@ -119,6 +119,21 @@ fn explorer(folder: &str) -> Option<HWND> {
                 return Some(h);
             }
         }
+    }
+}
+
+/// A menu at the mouse: number, text, and whether it can be chosen. The number of the chosen one, or 0.
+pub fn menu(items: &[(usize, String, bool)]) -> usize {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return 0 };
+        for (id, text, on) in items {
+            let _ = AppendMenuW(m, if *on { MF_STRING } else { MF_STRING | MF_GRAYED }, *id, &HSTRING::from(text.replace('&', "&&")));
+        }
+        let mut at = POINT::default();
+        let _ = GetCursorPos(&mut at);
+        let chosen = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, GetActiveWindow(), None);
+        let _ = DestroyMenu(m);
+        chosen.0 as usize
     }
 }
 

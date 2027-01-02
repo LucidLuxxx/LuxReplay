@@ -16,6 +16,7 @@ mod runtime;
 mod shell;
 mod tools;
 mod tray;
+mod update;
 mod window;
 
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -24,7 +25,9 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    if let Some(file) = preset::to_open() {
+    if std::env::args().nth(1).is_some_and(|a| a == update::ARG) {
+        update::run();
+    } else if let Some(file) = preset::to_open() {
         preset::open(&file);
     } else if std::env::args().any(|a| a == window::ARG) {
         window::run();

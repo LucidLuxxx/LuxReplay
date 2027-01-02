@@ -13,6 +13,9 @@
 6. **Create the release** on GitHub from the tag, with both files, the entry of the changelog and their SHA-256
    (`Get-FileHash <file>`).
 
+"Update automatically" finds a release by its tag and both files by their names, so these must look exactly as above. It gets
+every release that isn't a draft or a pre-release as soon as it is published.
+
 Keep `AppId` in `installer\LuxReplay.iss` the same in every release: it is how Windows knows that a new installer is an
 upgrade of the old one.
 

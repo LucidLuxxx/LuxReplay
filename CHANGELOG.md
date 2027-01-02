@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.0
+
+- **Automatic updates** (Settings > General, off by default): when LuxReplay starts, it looks for a newer release on GitHub, checks its SHA-256, installs it and starts again. This works for the installed and the portable version.
+- **Right-click to copy:** any text and link in LuxReplay's windows can be copied with the right mouse button. Text fields also offer Cut and Paste.
+
 ## 2.1.3
 
 - **Copying and pasting:** text copied in LuxReplay's windows can now be pasted into other programs, and the other way round. Before, what had been copied earlier was pasted instead.

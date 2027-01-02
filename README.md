@@ -23,7 +23,8 @@ The [user manual](docs/LuxReplay-Manual.pdf) explains everything step by step, w
 Settings apply as soon as you change them. Most of them start the recording anew, with an empty replay.
 
 Click the tray icon for the settings, right-click it for the menu. Closing the window leaves LuxReplay in the tray.
-"Start with Windows" and "Start minimized" are under General.
+"Start with Windows" and "Start minimized" are under General. So is "Update automatically", which is off by default: it looks
+for a newer release on GitHub when LuxReplay starts, and installs it.
 
 The installer puts LuxReplay into your user folder. Without it, keep LuxReplay in a folder it can write to (not in `Program Files`). Settings and logs are in `%APPDATA%\LuxReplay`.
 

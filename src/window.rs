@@ -14,6 +14,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 mod helper;
+mod outside;
 mod presets;
 mod tour;
 
@@ -40,41 +41,9 @@ pub fn run() {
         ..Default::default()
     };
     let _ = eframe::run_native("LuxReplay", options, Box::new(|cc| {
-        cc.egui_ctx.add_plugin(Outside);
+        cc.egui_ctx.add_plugin(outside::Outside::default());
         Ok(Box::new(Window::new(&cc.egui_ctx)))
     }));
-}
-
-/// Copying, pasting and links, in all windows. egui would need many more packages for them; without those it only copies for
-/// itself, and links do nothing.
-struct Outside;
-
-impl egui::Plugin for Outside {
-    fn debug_name(&self) -> &'static str {
-        "outside"
-    }
-
-    fn input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
-        input.events.retain_mut(|e| {
-            let egui::Event::Paste(text) = e else { return true };
-            *text = shell::copied().unwrap_or_default().replace("\r\n", "\n");
-            !text.is_empty()
-        });
-    }
-
-    fn output_hook(&mut self, _: &egui::Context, output: &mut egui::FullOutput) {
-        let commands = &mut output.platform_output.commands;
-        commands.retain(|c| {
-            let _ = match c {
-                egui::OutputCommand::CopyText(text) => shell::copy(text),
-                egui::OutputCommand::OpenUrl(to) => shell::browse(&to.url),
-                _ => return true,
-            };
-            false
-        });
-        // Only with something in egui's own clipboard is there an event to paste.
-        commands.push(egui::OutputCommand::CopyText("-".into()));
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -437,6 +406,9 @@ impl Window {
         });
         row(ui, "", "", |ui| {
             ui.checkbox(&mut self.cfg.start_minimized, "Start minimized, as an icon in the tray");
+        });
+        row(ui, "Updates", "Each time LuxReplay starts, it asks GitHub for a newer version, installs it and starts again. This takes a few seconds.", |ui| {
+            ui.checkbox(&mut self.cfg.auto_update, "Update automatically when LuxReplay starts");
         });
         row(ui, "Sounds", "", |ui| {
             ui.checkbox(&mut self.cfg.sounds, "Play a sound when a replay was saved");
