@@ -16,6 +16,8 @@ enum Guide {
     /// The measuring tools are on their way.
     Download,
     Test(Status),
+    /// The result was seen: an AI could make something of it.
+    AskAi,
 }
 
 #[derive(Default)]
@@ -51,6 +53,11 @@ pub(super) fn usable(p: &Preset, forms: &HashMap<String, Form>) -> Preset {
 }
 
 impl State {
+    pub fn new() -> State {
+        // (The window may have been closed during the test.)
+        State { guide: Status::unseen().then_some(Guide::Test(Status::Done)), ..Default::default() }
+    }
+
     /// Something else is in front of the pages.
     pub fn busy(&self) -> bool {
         self.choosing_ai || self.guide.is_some() || self.helper.is_some()
@@ -218,8 +225,12 @@ impl Window {
                             s.message = shell::recycle(&file).err().map(Err);
                             s.looked = None;
                         }
-                        if ui.button("Show file").clicked() {
-                            s.message = shell::reveal(&file).err().map(Err);
+                        if ui.button("Export...").on_hover_text("Save it as a file to share with others").clicked() {
+                            if let Some(to) = shell::pick_new_file(&preset::file_name(&p.name), "LuxReplay presets", preset::ENDING) {
+                                s.message = Some(preset::export(&p, &to).and_then(|_| shell::reveal(&to)).map(|_| {
+                                    format!("Exported \"{}\". Send this file to others. They add it in LuxReplay under Presets > Import.", p.name)
+                                }));
+                            }
                         }
                         let active = usable(&p, &self.forms).active(&cfg);
                         if ui.add_enabled(!active, egui::Button::new(if active { "In use" } else { "Use" })).clicked() {
@@ -351,10 +362,10 @@ impl Window {
         let report = Report::load().filter(|_| guide == Guide::Test(Status::Done));
         let (good, bad) = (Color32::from_rgb(80, 190, 110), red_of(ctx));
         let big = |t: String| RichText::new(t).size(17.0).strong();
-        let (mut start, mut close, mut cancel) = (false, false, false);
+        let (mut start, mut close, mut cancel, mut ask) = (false, false, false, false);
         egui::Modal::new(egui::Id::unique("test")).show(ctx, |ui| {
             ui.set_width(470.0);
-            ui.heading("Test My Game");
+            ui.heading(if guide == Guide::AskAi { "What's next?" } else { "Test My Game" });
             ui.add_space(6.0);
             let waiting = |ui: &mut egui::Ui, text: &str| {
                 ui.horizontal(|ui| {
@@ -403,7 +414,7 @@ impl Window {
                 }
                 Guide::Test(Status::Running) => {
                     waiting(ui, "The test is running in your game.");
-                    ui.label("The result appears in the game and here.");
+                    ui.label("When it is done, close your game and come back here. Your result will be waiting.");
                 }
                 Guide::Test(Status::Done) => {
                     if let Some(r) = &report {
@@ -416,7 +427,15 @@ impl Window {
                             }
                         });
                     }
-                    (go, leave) = (Some("Test again"), "Close");
+                    (go, leave) = (Some("Test again"), "Continue");
+                }
+                Guide::AskAi => {
+                    ui.label(big("Get settings made for your PC".into()));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("An AI such as ChatGPT or Claude can look at your test result and your hardware, and suggest recording settings that fit your PC. LuxReplay shows you what to do, one step at a time.").size(15.0));
+                    ui.add_space(4.0);
+                    ui.weak("You can also do this later, on the Presets page.");
+                    leave = "Not now";
                 }
                 Guide::Test(Status::Failed(why)) => {
                     ui.label(RichText::new(why).size(15.0).color(bad));
@@ -425,10 +444,17 @@ impl Window {
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
+                // The way on comes first.
+                let done = guide == Guide::Test(Status::Done);
+                let mut left = done && ui.add_sized([120.0, 34.0], egui::Button::new(big(leave.into()))).clicked();
                 if let Some(text) = go {
-                    start = ui.add_sized([120.0, 34.0], egui::Button::new(big(text.into()))).clicked();
+                    let text = if done { text.into() } else { big(text.into()) };
+                    start = ui.add_sized([120.0, 34.0], egui::Button::new(text)).clicked();
                 }
-                let left = ui.add_sized([90.0, 34.0], egui::Button::new(leave)).clicked();
+                if guide == Guide::AskAi {
+                    ask = ui.add_sized([120.0, 34.0], egui::Button::new(big("Ask AI".into()))).clicked();
+                }
+                left |= !done && ui.add_sized([90.0, 34.0], egui::Button::new(leave)).clicked();
                 (close, cancel) = (left, left && matches!(guide, Guide::Test(Status::Waiting | Status::Ready(_) | Status::Running)));
             });
         });
@@ -440,6 +466,11 @@ impl Window {
         }
         if start {
             self.start_test();
+        } else if ask {
+            (self.presets.guide, self.presets.choosing_ai, self.page) = (None, true, Page::Presets);
+        } else if close && guide == Guide::Test(Status::Done) {
+            Status::forget();
+            self.presets.guide = Some(Guide::AskAi);
         } else {
             self.presets.guide = (!close).then_some(guide);
         }

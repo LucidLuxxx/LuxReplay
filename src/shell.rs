@@ -40,6 +40,24 @@ pub fn pick_file(name: &str, pattern: &str) -> Option<PathBuf> {
     pick(FOS_FILEMUSTEXIST, None, Some((&name.into(), &pattern.into()))).map(PathBuf::from)
 }
 
+/// Where to save a file, as "name.ending". Windows asks before it replaces one.
+pub fn pick_new_file(name: &str, kind: &str, ending: &str) -> Option<PathBuf> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dialog.SetOptions(dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT).ok()?;
+        let (kind, pattern) = (HSTRING::from(kind), HSTRING::from(format!("*.{ending}")));
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kind.as_ptr()), pszSpec: PCWSTR(pattern.as_ptr()) }]).ok()?;
+        dialog.SetDefaultExtension(&HSTRING::from(ending)).ok()?;
+        dialog.SetFileName(&HSTRING::from(format!("{name}.{ending}"))).ok()?;
+        dialog.Show(Some(GetForegroundWindow())).ok()?; // cancelling is an error
+        let path = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.0 as _));
+        text.filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+}
+
 /// Opens the folder of a file in Explorer, with the file selected.
 pub fn reveal(file: &Path) -> Result<(), String> {
     unsafe {

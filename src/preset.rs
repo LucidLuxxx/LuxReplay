@@ -191,7 +191,7 @@ fn own(file: &Path) -> Option<Preset> {
     (p.format == FORMAT && p.version == 1).then_some(p)
 }
 
-fn file_name(name: &str) -> String {
+pub fn file_name(name: &str) -> String {
     let clean: String = name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect();
     let clean = clean.trim_matches([' ', '.']);
     // (Windows has names of devices, such as CON and NUL.)
@@ -210,6 +210,12 @@ pub fn save(p: &Preset) -> Result<(), String> {
         std::fs::write(path_of(&p.name), serde_json::to_string_pretty(p)?)
     };
     write().map_err(|e| format!("The preset could not be saved: {e}"))
+}
+
+/// A copy for someone else.
+pub fn export(p: &Preset, to: &Path) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(p).map_err(|e| e.to_string())?;
+    std::fs::write(to, text).map_err(|e| format!("The preset could not be saved there: {e}"))
 }
 
 /// The one in the file for the AI. It isn't an answer.
@@ -330,6 +336,16 @@ mod tests {
         let (now, wrong) = p.onto(&other);
         assert!(wrong.is_empty() && now.records_like(&Config { save_dir: "E:/other".into(), mic: false, ..c }));
         assert_eq!(p.summary(), "1080p, 120 fps, obs_nvenc_h264_tex, CQP 17");
+    }
+
+    #[test]
+    fn an_exported_preset_can_be_read_by_others() {
+        let p = Preset::of(&config(), "Ranked: 1/2", "For Apex");
+        let file = std::env::temp_dir().join(format!("{} {}.{ENDING}", file_name(&p.name), std::process::id()));
+        export(&p, &file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(Preset::parse(&text).unwrap(), [(p, vec![])]);
     }
 
     #[test]

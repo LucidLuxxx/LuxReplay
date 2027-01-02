@@ -118,7 +118,7 @@ impl Window {
             forms: HashMap::new(),
             asked: HashMap::new(),
             no_forms: HashSet::new(),
-            presets: Default::default(),
+            presets: presets::State::new(),
             problem: None,
             installing: None,
             fetching: None,

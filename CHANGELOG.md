@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.0
+
+- **Export presets** (Settings > Presets): save a preset as a file and share it with others. The folder opens with the file selected. This replaces "Show file".
+- **Test My Game** now says what to do when it is done: close the game and go back to LuxReplay. The result waits there, even if the window was closed, and the next step offers Ask AI.
+
 ## 2.2.0
 
 - **Automatic updates** (Settings > General, off by default): when LuxReplay starts, it looks for a newer release on GitHub, checks its SHA-256, installs it and starts again. This works for the installed and the portable version.

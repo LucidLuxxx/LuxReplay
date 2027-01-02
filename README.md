@@ -60,7 +60,7 @@ away after 2.5 seconds unless there are more. Windows passes on frame times with
 Under Settings > Overlay. Click Start, allow LuxReplay to measure if Windows asks, and go to your game: a message there says
 which key starts the test (F8, or the next one that is free). You don't need to open the overlay. LuxReplay pauses the
 recording, counts down 5 seconds and measures; then it starts the recording and does the same again. Nothing is shown while it
-measures. The result appears in the game and in LuxReplay's window.
+measures. The result appears in the game and waits in LuxReplay's window, which then offers to go on with Ask AI.
 
 Do the same in both halves. Runs vary by a few percent. A frame rate limit or V-Sync hides what recording costs, so turn it off
 for the test. The test empties the current replay.
@@ -70,7 +70,7 @@ for the test. The test empties the current replay.
 Under Settings > Presets. A preset is a small JSON file ending in `.lrp` with the recording settings: encoder, quality,
 resolution, frame rate, format and replay length. It doesn't hold hotkeys, folders, devices, or whether the microphone is
 recorded. They are kept in `%APPDATA%\LuxReplay\presets`. In imported files, unknown settings and free text for encoders are
-left out, and every value is checked against what OBS says the encoder takes.
+left out, and every value is checked against what OBS says the encoder takes. Export saves one as a file to share.
 
 **Ask AI** writes `Documents\LuxReplay AI\LuxReplay for AI.txt` and opens the AI you choose in your browser. A small window and
 the folder with the file stay on top and lead you through it: drag the file into the chat, click Copy on the

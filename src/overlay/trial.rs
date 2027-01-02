@@ -43,7 +43,20 @@ impl Status {
     pub fn load() -> Option<Status> {
         serde_json::from_str(&std::fs::read_to_string(Status::path()).ok()?).ok()
     }
+
+    /// The result of a test is there, and nobody has seen it in LuxReplay's window yet.
+    pub fn unseen() -> bool {
+        let age = std::fs::metadata(Status::path()).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        age.is_some_and(|a| a < UNSEEN) && Status::load() == Some(Status::Done)
+    }
+
+    pub fn forget() {
+        let _ = std::fs::remove_file(Status::path());
+    }
 }
+
+/// After that, a result isn't news any more.
+const UNSEEN: Duration = Duration::from_secs(3600);
 
 /// Nobody plays twice this much alike, in percent: something else sets the frame rate.
 const LIMITED: f64 = 0.2;
@@ -155,7 +168,10 @@ impl Report {
             rows.push(line(&format!("{lost:.1}% of the replay's frames were lost."), RED));
         }
         if !close.is_empty() {
-            rows.push(line(&format!("{close} closes this."), DIM));
+            rows.push(Row::Line);
+            rows.push(Row::Text(vec![span("Done! Now close your game", Size::Normal, GREEN)], Vec::new()));
+            rows.push(Row::Text(vec![span("and go back to LuxReplay.", Size::Normal, GREEN)], Vec::new()));
+            rows.push(line(&format!("{close} only hides this message."), DIM));
         }
         rows
     }
